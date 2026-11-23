@@ -2,10 +2,10 @@ import { useRef, useState } from 'react'
 import { supabase } from '../lib/supabaseClient'
 import { descargarReportePdf } from '../lib/reportePdf'
 
-// Botón flotante (esquina inferior derecha) que abre el reporte semanal
-// generado por Gemini. Se muestra solo a los roles de ROLES_REPORTE_IA
-// (ver Layout.jsx). La llamada a Gemini ocurre en la Edge Function
-// `reporte-semanal`; la API key nunca llega al navegador.
+// Botón flotante (esquina inferior derecha) que abre el reporte semanal.
+// Se muestra solo a los roles de ROLES_REPORTE_IA (ver Layout.jsx). La
+// llamada a Groq ocurre en la Edge Function `reporte-semanal`; la API key
+// nunca llega al navegador.
 
 const formatoCLP = new Intl.NumberFormat('es-CL', {
   style: 'currency',
@@ -85,12 +85,14 @@ export default function ReporteIA() {
   const [cargando, setCargando] = useState(false)
   const [generando, setGenerando] = useState(false)
   const [error, setError] = useState(null)
+  const [advertencia, setAdvertencia] = useState(null)
   const [exportando, setExportando] = useState(false)
   const panelRef = useRef(null)
 
   const cargarReporte = async (id) => {
     setCargando(true)
     setError(null)
+    setAdvertencia(null)
     const { data, error: err } = await supabase
       .from('reporte_semanal')
       .select('*')
@@ -132,15 +134,24 @@ export default function ReporteIA() {
   const generar = async () => {
     setGenerando(true)
     setError(null)
-    const { data, error: err } = await supabase.functions.invoke('reporte-semanal', { method: 'POST' })
-    if (err) {
-      setError(await mensajeDeError(err))
-    } else {
-      const { id_reporte, fecha_desde, fecha_hasta, created_at } = data.reporte
-      setReporte(data.reporte)
-      setHistorial((prev) => [{ id_reporte, fecha_desde, fecha_hasta, created_at }, ...(prev ?? [])])
+    setAdvertencia(null)
+    try {
+      const { data, error: err } = await supabase.functions.invoke('reporte-semanal', { method: 'POST' })
+      if (err) {
+        setError(await mensajeDeError(err))
+      } else if (!data?.reporte) {
+        setError('La función no devolvió un reporte.')
+      } else {
+        const { id_reporte, fecha_desde, fecha_hasta, created_at } = data.reporte
+        setReporte(data.reporte)
+        setHistorial((prev) => [{ id_reporte, fecha_desde, fecha_hasta, created_at }, ...(prev ?? [])])
+        setAdvertencia(data.advertencia ?? null)
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'No se pudo generar el reporte.')
+    } finally {
+      setGenerando(false)
     }
-    setGenerando(false)
   }
 
   const descargarPdf = async () => {
@@ -238,7 +249,8 @@ export default function ReporteIA() {
           <div className="reporte-ia-body">
             {error && <p className="form-error">{error}</p>}
             {cargando && <p>Cargando reporte…</p>}
-            {generando && <p>Gemini está analizando la semana del taller. Puede tardar unos segundos.</p>}
+            {advertencia && <p className="form-error">{advertencia}</p>}
+            {generando && <p>La IA está analizando la semana del taller. Puede tardar unos segundos.</p>}
 
             {!cargando && !generando && !reporte && !error && (
               <p>

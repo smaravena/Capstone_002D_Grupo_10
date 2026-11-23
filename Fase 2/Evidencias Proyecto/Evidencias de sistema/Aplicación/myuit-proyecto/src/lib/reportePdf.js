@@ -110,7 +110,7 @@ function dibujarPie(pdf, reporte, pagina, total) {
   pdf.setFontSize(8)
   pdf.setTextColor(...GRIS)
   pdf.text(
-    `Indicadores calculados desde la base de datos · Análisis redactado con IA (${reporte.modelo ?? 'Gemini'})`,
+    `Indicadores calculados desde la base de datos · Análisis generado con ${reporte.modelo ?? 'IA'}`,
     MARGEN_X,
     alto - 9,
   )
