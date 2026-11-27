@@ -3,8 +3,8 @@ import { supabase } from '../lib/supabaseClient'
 import iconoTaller from '../assets/icono.png'
 
 // Dashboard de la Jefa de taller: KPIs del negocio calculados en el navegador
-// a partir de pedidos, servicios, clientes y trabajos. Los montos de pedidos
-// se calculan como precio unitario × cantidad de prendas de cada detalle.
+// a partir de pedidos, servicios, clientes y trabajos. Los montos suman
+// el abono recibido y el saldo pendiente de sus detalles.
 
 const MESES_GRAFICO = 6
 const TOP_CLIENTES = 5
@@ -79,10 +79,12 @@ function calcularKpis({ pedidos, servicios, clientes, trabajos }) {
       fec_ter: p.fec_ter,
       created_at: p.created_at,
       abono: Number(p.abono || 0),
-      monto: (p.detalle_pedido ?? []).reduce(
-        (acc, d) => acc + Number(d.precio || 0) * Number(d.cant_prendas || 0),
-        0,
-      ),
+      monto:
+        Number(p.abono || 0) +
+        (p.detalle_pedido ?? []).reduce(
+          (acc, d) => acc + Number(d.precio || 0) * Number(d.cant_prendas || 0),
+          0,
+        ),
     })),
     ...servicios.map((s) => ({
       clave: `S${s.id_servicio}`,
@@ -93,7 +95,7 @@ function calcularKpis({ pedidos, servicios, clientes, trabajos }) {
       fec_ter: s.fec_ter,
       created_at: s.created_at,
       abono: Number(s.abono || 0),
-      monto: (s.detalle_servicio ?? []).reduce((acc, d) => acc + Number(d.precio || 0), 0),
+      monto: Number(s.abono || 0) + (s.detalle_servicio ?? []).reduce((acc, d) => acc + Number(d.precio || 0), 0),
     })),
   ]
 
@@ -128,9 +130,18 @@ function calcularKpis({ pedidos, servicios, clientes, trabajos }) {
   const porCliente = new Map()
   ordenes.forEach((o) => {
     if (o.id_cli == null) return
-    const c = porCliente.get(o.id_cli) ?? { nombre: nombres.get(o.id_cli) ?? `Cliente #${o.id_cli}`, ordenes: 0, gasto: 0 }
+    const c = porCliente.get(o.id_cli) ?? {
+      nombre: nombres.get(o.id_cli) ?? `Cliente #${o.id_cli}`,
+      ordenes: 0,
+      gasto: 0,
+      pagado: 0,
+      deuda: 0,
+    }
     c.ordenes += 1
     c.gasto += o.monto
+    const pagado = o.estado === 'listo' ? o.monto : o.abono
+    c.pagado += pagado
+    c.deuda += o.monto - pagado
     porCliente.set(o.id_cli, c)
   })
   const listaClientes = [...porCliente.values()]
@@ -361,7 +372,7 @@ function GraficoVentasMes({ meses }) {
 }
 
 // Barras horizontales ordenadas (una sola serie). El valor va en la punta.
-function Ranking({ titulo, sub, filas, valor, formato, vacio }) {
+function Ranking({ titulo, sub, filas, valor, formato, vacio, desglosado = false }) {
   const maximo = Math.max(1, ...filas.map(valor))
   return (
     <div className="dash-card">
@@ -371,16 +382,57 @@ function Ranking({ titulo, sub, filas, valor, formato, vacio }) {
         <p className="dash-vacio">{vacio}</p>
       ) : (
         <ol className="dash-ranking">
-          {filas.map((f, i) => (
-            <li key={`${i}-${f.nombre}`} title={`${f.nombre}: ${formato(valor(f))}`}>
-              <span className="dash-ranking-nombre">{f.nombre}</span>
-              <div className="dash-ranking-fila">
-                <div className="dash-ranking-barra" style={{ width: `${(valor(f) / maximo) * 100}%` }} />
-                <span className="dash-ranking-valor">{formato(valor(f))}</span>
-              </div>
-            </li>
-          ))}
+          {filas.map((f, i) => {
+            const total = valor(f)
+            const pagado = f.pagado ?? 0
+            const deuda = f.deuda ?? 0
+            const detalle = desglosado
+              ? `; pagado ${formato(pagado)}; deuda ${formato(deuda)}`
+              : ''
+
+            return (
+              <li key={`${i}-${f.nombre}`} title={`${f.nombre}: ${formato(total)}${detalle}`}>
+                <span className="dash-ranking-nombre">{f.nombre}</span>
+                <div className="dash-ranking-fila">
+                  <div
+                    className={`dash-ranking-barra${desglosado ? ' dash-ranking-barra-desglosada' : ''}`}
+                    style={{ width: `${(total / maximo) * 100}%` }}
+                    role={desglosado ? 'img' : undefined}
+                    aria-label={
+                      desglosado ? `Pagado ${formato(pagado)}, deuda ${formato(deuda)}` : undefined
+                    }
+                  >
+                    {desglosado && total > 0 && (
+                      <>
+                        <span
+                          className="dash-ranking-segmento-pagado"
+                          style={{ width: `${(pagado / total) * 100}%` }}
+                        />
+                        <span
+                          className="dash-ranking-segmento-deuda"
+                          style={{ width: `${(deuda / total) * 100}%` }}
+                        />
+                      </>
+                    )}
+                  </div>
+                  <span className="dash-ranking-valor">{formato(total)}</span>
+                </div>
+              </li>
+            )
+          })}
         </ol>
+      )}
+      {desglosado && filas.length > 0 && (
+        <div className="dash-ranking-leyenda" role="group" aria-label="Leyenda del monto">
+          <span>
+            <i className="dash-ranking-leyenda-pagado" />
+            Pagado
+          </span>
+          <span>
+            <i className="dash-ranking-leyenda-deuda" />
+            Deuda
+          </span>
+        </div>
       )}
     </div>
   )
@@ -483,6 +535,7 @@ export default function Dashboard() {
               valor={(f) => f.gasto}
               formato={(n) => clp.format(n)}
               vacio="Aún no hay pedidos registrados."
+              desglosado
             />
             <Ranking
               titulo="Carga por trabajadora"

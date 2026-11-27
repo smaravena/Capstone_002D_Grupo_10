@@ -2463,6 +2463,48 @@
   background: var(--chart-mark);
 }
 
+.dash-ranking-barra-desglosada {
+  display: flex;
+  overflow: hidden;
+  background: transparent;
+}
+
+.dash-ranking-segmento-pagado,
+.dash-ranking-segmento-deuda {
+  height: 100%;
+  flex-shrink: 0;
+  background: var(--chart-mark);
+}
+
+.dash-ranking-segmento-deuda {
+  opacity: 0.3;
+}
+
+.dash-ranking-leyenda {
+  display: flex;
+  gap: 14px;
+  margin-top: 12px;
+  color: var(--text);
+  font-size: 12px;
+}
+
+.dash-ranking-leyenda span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.dash-ranking-leyenda i {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  background: var(--chart-mark);
+}
+
+.dash-ranking-leyenda-deuda {
+  opacity: 0.3;
+}
+
 .dash-ranking-valor {
   flex-shrink: 0;
   font-size: 13px;

@@ -293,7 +293,7 @@ export async function exportarDashboardPdf(kpis) {
     pdf.setFont('helvetica', 'normal')
     pdf.setFontSize(8)
     pdf.setTextColor(...GRIS)
-    pdf.text('Montos de pedidos: precio unitario × cantidad de prendas.', margen, altoPagina - 9)
+    pdf.text('Montos: abono recibido + saldo pendiente de los detalles.', margen, altoPagina - 9)
     pdf.setFont('helvetica', 'bold')
     pdf.setTextColor(...TINTA)
     pdf.text(`Página ${p} de ${total}`, anchoPagina - margen, altoPagina - 9, { align: 'right' })

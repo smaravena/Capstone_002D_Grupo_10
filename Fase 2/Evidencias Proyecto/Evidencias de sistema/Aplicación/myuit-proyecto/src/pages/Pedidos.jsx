@@ -354,7 +354,9 @@ export default function Pedidos() {
       const coincideCategoria = categoriasPrecio.some((c) => c.nombre === detalle.tipo_prenda)
       if (coincideCategoria && !detalle.talla.trim()) errores[campo('talla')] = 'Indica la talla.'
       errores[campo('cant_prendas')] = validarCantidad(detalle.cant_prendas)
-      errores[campo('precio')] = validarPrecio(detalle.precio)
+      if (detalle.precio !== '' || Number(valores.abono) <= 0) {
+        errores[campo('precio')] = validarPrecio(detalle.precio)
+      }
       if (!detalle.id_usu_corte) errores[campo('id_usu_corte')] = 'Selecciona una cortadora.'
       if (!detalle.id_usu_armado) errores[campo('id_usu_armado')] = 'Selecciona una operaria.'
     })

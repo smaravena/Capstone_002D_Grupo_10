@@ -101,17 +101,13 @@ export default function Usuarios() {
 
     setDeleting(true)
     setDeleteError(null)
-    const { error } = await supabase.from('usuario').delete().eq('id_usu', usuarioActivo.id_usu)
+    const { error } = await supabase.rpc('eliminar_usuario_si_pedidos_listos', {
+      p_id_usu: usuarioActivo.id_usu,
+    })
     setDeleting(false)
 
     if (error) {
-      if (error.code === '23503') {
-        setDeleteError(
-          'No se puede eliminar este usuario porque tiene trabajos asignados. Reasigna o elimina esos trabajos antes de eliminarlo.',
-        )
-      } else {
-        setDeleteError(error.message)
-      }
+      setDeleteError(error.message)
       return
     }
     setUsuarios((prev) => prev.filter((u) => u.id_usu !== usuarioActivo.id_usu))
@@ -355,7 +351,10 @@ export default function Usuarios() {
                 {usuarioActivo.nom_usuario} {usuarioActivo.ape_usuario}
               </strong>
             </p>
-            <p className="modal-hint">Esta acción no se puede deshacer.</p>
+            <p className="modal-hint">
+              Esta acción no se puede deshacer. Solo se permite si sus trabajos están Terminados y los pedidos
+              asociados están Listos; se conservarán los pedidos y sus detalles.
+            </p>
 
             {deleteError && <p className="form-error">{deleteError}</p>}
 
