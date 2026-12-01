@@ -12,8 +12,6 @@ import fotoTaller3 from '../assets/foto_taller3.jpeg'
 import fotoTaller4 from '../assets/foto_taller4.jpeg'
 import fotoTaller5 from '../assets/foto_taller5.jpeg'
 import fotoTaller6 from '../assets/foto_taller6.jpeg'
-import fotoTaller7 from '../assets/foto_taller7.jpeg'
-import fotoTaller8 from '../assets/foto_taller8.jpeg'
 
 const FOTOS_TALLER = [
   fotoTaller1,
@@ -22,8 +20,6 @@ const FOTOS_TALLER = [
   fotoTaller4,
   fotoTaller5,
   fotoTaller6,
-  fotoTaller7,
-  fotoTaller8,
 ]
 
 // Colores por letra, tomados del logo
