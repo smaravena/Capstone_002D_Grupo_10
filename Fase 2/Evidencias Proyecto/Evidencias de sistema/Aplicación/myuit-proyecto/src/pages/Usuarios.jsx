@@ -19,6 +19,18 @@ const validarUsuario = (form) =>
     correo: validarCorreo(form.correo),
   })
 
+const obtenerMensajeError = async (error) => {
+  if (error.context instanceof Response) {
+    try {
+      const body = await error.context.clone().json()
+      if (typeof body.error === 'string') return body.error
+    } catch {
+      // Si la respuesta no es JSON, se conserva el mensaje original del SDK.
+    }
+  }
+  return error.message
+}
+
 export default function Usuarios() {
   const [usuarios, setUsuarios] = useState([])
   const [loading, setLoading] = useState(true)
@@ -101,17 +113,23 @@ export default function Usuarios() {
 
     setDeleting(true)
     setDeleteError(null)
-    const { error } = await supabase.rpc('eliminar_usuario_si_pedidos_listos', {
-      p_id_usu: usuarioActivo.id_usu,
-    })
-    setDeleting(false)
+    try {
+      const { error } = await supabase.functions.invoke('eliminar-usuario', {
+        body: { id_usu: usuarioActivo.id_usu },
+      })
 
-    if (error) {
-      setDeleteError(error.message)
-      return
+      if (error) {
+        setDeleteError(await obtenerMensajeError(error))
+        return
+      }
+
+      setUsuarios((prev) => prev.filter((u) => u.id_usu !== usuarioActivo.id_usu))
+      cerrarModal()
+    } catch (error) {
+      setDeleteError(error instanceof Error ? error.message : 'No se pudo eliminar el usuario.')
+    } finally {
+      setDeleting(false)
     }
-    setUsuarios((prev) => prev.filter((u) => u.id_usu !== usuarioActivo.id_usu))
-    cerrarModal()
   }
 
   const handleSubmit = async (event) => {
