@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict 7rMV5Rtz2mi5LeUhBwq9j7xccWUrTsWoGMi70bx17UkuGIyhI6hc3mi3YH64Gmt
+\restrict 0K2Tjz4dK4tSwLLbTccoFgiXq4gnsswbIp8NcwtMVfYugFR35m8hz1y2NLqMlKu
 
 -- Dumped from database version 17.6
 -- Dumped by pg_dump version 18.6
@@ -137,6 +137,7 @@ DROP INDEX IF EXISTS storage.idx_objects_delete_markers;
 DROP INDEX IF EXISTS storage.idx_objects_current_version;
 DROP INDEX IF EXISTS storage.idx_objects_bucket_id_name_lower;
 DROP INDEX IF EXISTS storage.idx_objects_bucket_id_name;
+DROP INDEX IF EXISTS storage.idx_multipart_uploads_parts_upload_part;
 DROP INDEX IF EXISTS storage.idx_multipart_uploads_list;
 DROP INDEX IF EXISTS storage.buckets_analytics_unique_name_idx;
 DROP INDEX IF EXISTS storage.bucket_lifecycle_states_due_idx;
@@ -415,6 +416,7 @@ DROP FUNCTION IF EXISTS public.rls_auto_enable();
 DROP FUNCTION IF EXISTS public.metricas_semanales(p_desde timestamp with time zone, p_hasta timestamp with time zone);
 DROP FUNCTION IF EXISTS public.establecer_password_inicial(p_correo text, p_password text);
 DROP FUNCTION IF EXISTS public.es_admin();
+DROP FUNCTION IF EXISTS public.eliminar_usuario_si_pedidos_listos(p_id_usu integer);
 DROP FUNCTION IF EXISTS public.correos_jefa_taller();
 DROP FUNCTION IF EXISTS pgbouncer.get_auth(p_usename text);
 DROP FUNCTION IF EXISTS graphql_public.graphql("operationName" text, query text, variables jsonb, extensions jsonb);
@@ -1029,9 +1031,18 @@ CREATE FUNCTION extensions.pgrst_ddl_watch() RETURNS event_trigger
     AS $$
 DECLARE
   cmd record;
+  obj_schema text;
 BEGIN
   FOR cmd IN SELECT * FROM pg_event_trigger_ddl_commands()
   LOOP
+    -- triggers and rules have no schema of their own (schema_name is NULL),
+    -- so use the schema of the table they belong to
+    obj_schema := CASE
+      WHEN cmd.object_type IN ('trigger', 'rule')
+        THEN (pg_identify_object_as_address(cmd.classid, cmd.objid, cmd.objsubid)).object_names[1]
+      ELSE cmd.schema_name
+    END;
+
     IF cmd.command_tag IN (
       'CREATE SCHEMA', 'ALTER SCHEMA'
     , 'CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO', 'ALTER TABLE'
@@ -1045,7 +1056,8 @@ BEGIN
     , 'COMMENT'
     )
     -- don't notify in case of CREATE TEMP table or other objects created on pg_temp
-    AND cmd.schema_name is distinct from 'pg_temp'
+    -- also exclude any objects inside Supabase schemas
+    AND COALESCE(obj_schema, '') NOT IN ('pg_temp', 'auth', 'realtime', '_realtime', 'storage')
     THEN
       NOTIFY pgrst, 'reload schema';
     END IF;
@@ -1063,9 +1075,17 @@ CREATE FUNCTION extensions.pgrst_drop_watch() RETURNS event_trigger
     AS $$
 DECLARE
   obj record;
+  obj_schema text;
 BEGIN
   FOR obj IN SELECT * FROM pg_event_trigger_dropped_objects()
   LOOP
+    -- triggers and rules have no schema of their own (schema_name is NULL),
+    -- so use the schema of the table they belonged to
+    obj_schema := CASE
+      WHEN obj.object_type IN ('trigger', 'rule') THEN obj.address_names[1]
+      ELSE obj.schema_name
+    END;
+
     IF obj.object_type IN (
       'schema'
     , 'table'
@@ -1078,6 +1098,8 @@ BEGIN
     , 'rule'
     )
     AND obj.is_temporary IS false -- no pg_temp objects
+    -- also exclude any objects inside Supabase schemas
+    AND COALESCE(obj_schema, '') NOT IN ('pg_temp', 'auth', 'realtime', '_realtime', 'storage')
     THEN
       NOTIFY pgrst, 'reload schema';
     END IF;
@@ -1220,6 +1242,91 @@ CREATE FUNCTION public.correos_jefa_taller() RETURNS SETOF text
   from public.usuario as u
   where u.rol_usu = 'Jefa de taller'
     and u.correo is not null
+$$;
+
+
+--
+-- Name: eliminar_usuario_si_pedidos_listos(integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.eliminar_usuario_si_pedidos_listos(p_id_usu integer) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM public.usuario u
+    WHERE u.auth_user_id = auth.uid()
+      AND u.rol_usu = 'Jefa de taller'
+  ) THEN
+    RAISE EXCEPTION 'No tienes permiso para eliminar usuarios.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  PERFORM 1
+  FROM public.usuario u
+  WHERE u.id_usu = p_id_usu
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'El usuario ya no existe.'
+      USING ERRCODE = 'P0002';
+  END IF;
+
+  PERFORM 1
+  FROM public.trabajo t
+  WHERE t.id_usu = p_id_usu
+  FOR UPDATE;
+
+  PERFORM 1
+  FROM public.pedido p
+  WHERE p.id_usu_responsable = p_id_usu
+     OR EXISTS (
+       SELECT 1
+       FROM public.trabajo t
+       JOIN public.detalle_pedido d ON d.id_detalle = t.id_detalle
+       WHERE t.id_usu = p_id_usu
+         AND d.id_pedido = p.id_pedido
+     )
+  FOR UPDATE;
+
+  IF EXISTS (
+    SELECT 1
+    FROM public.trabajo t
+    JOIN public.detalle_pedido d ON d.id_detalle = t.id_detalle
+    JOIN public.pedido p ON p.id_pedido = d.id_pedido
+    WHERE t.id_usu = p_id_usu
+      AND (t.estado <> 'terminado' OR p.estado_pedido <> 'listo')
+  ) OR EXISTS (
+    SELECT 1
+    FROM public.pedido p
+    WHERE p.id_usu_responsable = p_id_usu
+      AND p.estado_pedido <> 'listo'
+  ) THEN
+    RAISE EXCEPTION 'No se puede eliminar: los trabajos deben estar Terminados y todos los pedidos asociados deben estar Listos.'
+      USING ERRCODE = '23514';
+  END IF;
+
+  DELETE FROM public.trabajo_historial h
+  USING public.trabajo t
+  WHERE h.id_trabajo = t.id_trabajo
+    AND t.id_usu = p_id_usu;
+
+  UPDATE public.trabajo_historial
+  SET id_usu = NULL
+  WHERE id_usu = p_id_usu;
+
+  UPDATE public.pedido
+  SET id_usu_responsable = NULL
+  WHERE id_usu_responsable = p_id_usu;
+
+  DELETE FROM public.trabajo
+  WHERE id_usu = p_id_usu;
+
+  DELETE FROM public.usuario
+  WHERE id_usu = p_id_usu;
+END;
 $$;
 
 
@@ -2350,8 +2457,8 @@ BEGIN
   BEGIN
     generated_id := gen_random_uuid();
 
-    -- Check if payload has an 'id' key, if not, add the generated UUID
-    IF payload ? 'id' THEN
+    -- Add the generated UUID as 'id' to object payloads that don't have one
+    IF jsonb_typeof(payload) <> 'object' OR payload ? 'id' THEN
       final_payload := payload;
     ELSE
       final_payload := jsonb_set(payload, '{id}', to_jsonb(generated_id));
@@ -4730,6 +4837,8 @@ CREATE TABLE auth.custom_oauth_providers (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     custom_claims_allowlist text[] DEFAULT '{}'::text[] NOT NULL,
+    client_auth_method text DEFAULT 'client_secret'::text NOT NULL,
+    client_assertion_audience text,
     CONSTRAINT custom_oauth_providers_authorization_url_https CHECK (((authorization_url IS NULL) OR (authorization_url ~~ 'https://%'::text))),
     CONSTRAINT custom_oauth_providers_authorization_url_length CHECK (((authorization_url IS NULL) OR (char_length(authorization_url) <= 2048))),
     CONSTRAINT custom_oauth_providers_client_id_length CHECK (((char_length(client_id) >= 1) AND (char_length(client_id) <= 512))),
@@ -6107,7 +6216,7 @@ COPY auth.audit_log_entries (instance_id, id, payload, created_at, ip_address) F
 -- Data for Name: custom_oauth_providers; Type: TABLE DATA; Schema: auth; Owner: -
 --
 
-COPY auth.custom_oauth_providers (id, provider_type, identifier, name, client_id, client_secret, acceptable_client_ids, scopes, pkce_enabled, attribute_mapping, authorization_params, enabled, email_optional, issuer, discovery_url, skip_nonce_check, cached_discovery, discovery_cached_at, authorization_url, token_url, userinfo_url, jwks_uri, created_at, updated_at, custom_claims_allowlist) FROM stdin;
+COPY auth.custom_oauth_providers (id, provider_type, identifier, name, client_id, client_secret, acceptable_client_ids, scopes, pkce_enabled, attribute_mapping, authorization_params, enabled, email_optional, issuer, discovery_url, skip_nonce_check, cached_discovery, discovery_cached_at, authorization_url, token_url, userinfo_url, jwks_uri, created_at, updated_at, custom_claims_allowlist, client_auth_method, client_assertion_audience) FROM stdin;
 \.
 
 
@@ -6149,7 +6258,13 @@ COPY auth.instances (id, uuid, raw_base_config, created_at, updated_at) FROM std
 --
 
 COPY auth.mfa_amr_claims (session_id, created_at, updated_at, authentication_method, id) FROM stdin;
-d839a5f4-54a3-4df2-a9dd-13ca3105dd90	2026-11-18 13:04:26.582597+00	2026-11-18 13:04:26.582597+00	password	55e5067f-d3e1-4d12-a782-9d2c08cdcc7f
+bcd9d7fe-d3b3-4b1b-ad4c-bf731430a252	2026-11-18 18:37:26.284901+00	2026-11-18 18:37:26.284901+00	password	c5bff9d9-1ee6-4811-a6f9-fb8d6e894732
+8e35e1db-cd1d-4ef4-8f67-c6de325bc66e	2026-11-27 15:30:16.923059+00	2026-11-27 15:30:16.923059+00	password	ad8867a5-99fe-401b-8bbe-3860df80bf4f
+c65eb625-402c-466c-92ac-33df4c84a816	2026-11-27 16:09:42.930567+00	2026-11-27 16:09:42.930567+00	password	3d2af488-acd0-4675-9bbb-1a0f108121a8
+38e69dbf-b8d7-4613-89c4-2916c4c6e3f5	2026-11-27 16:10:12.243476+00	2026-11-27 16:10:12.243476+00	password	276dfc76-e9fb-4e8b-9877-f31bffaa8d1a
+24e961c5-a464-4d06-8874-ccd658a6c8b4	2026-12-01 14:10:08.359026+00	2026-12-01 14:10:08.359026+00	password	ae44e0e2-be1d-4566-8b26-8759cd79f6cf
+7772b806-d057-4d2e-87d5-85dcb77ad6a5	2026-12-01 14:10:51.566669+00	2026-12-01 14:10:51.566669+00	password	12b68dd9-c327-4f60-9402-649a71390a9f
+f9de75b7-e2c9-466a-b1f8-b5247d3c3c05	2026-12-01 14:13:00.680487+00	2026-12-01 14:13:00.680487+00	password	9906d1f1-1ae6-4dd8-b888-293262c1282b
 \.
 
 
@@ -6234,7 +6349,16 @@ b49be36f-8b09-4d8c-8c7e-561b0df75e9b	c6e673f9-5c8b-40d2-8d45-f731187eb9d4	confir
 --
 
 COPY auth.refresh_tokens (instance_id, id, token, user_id, revoked, created_at, updated_at, parent, session_id) FROM stdin;
-00000000-0000-0000-0000-000000000000	135	odj5sir65g67	8394e6ea-f3b3-4089-bba5-4b5a655426a7	f	2026-11-18 13:04:26.5773+00	2026-11-18 13:04:26.5773+00	\N	d839a5f4-54a3-4df2-a9dd-13ca3105dd90
+00000000-0000-0000-0000-000000000000	140	yi3jespfur73	ad266a98-359d-402b-8a93-639a1aaef47f	t	2026-11-18 23:29:04.386654+00	2026-11-27 15:29:47.084755+00	xyqqr67lhlyp	bcd9d7fe-d3b3-4b1b-ad4c-bf731430a252
+00000000-0000-0000-0000-000000000000	156	mnuinqtdinxa	ad266a98-359d-402b-8a93-639a1aaef47f	f	2026-11-27 15:29:47.090883+00	2026-11-27 15:29:47.090883+00	yi3jespfur73	bcd9d7fe-d3b3-4b1b-ad4c-bf731430a252
+00000000-0000-0000-0000-000000000000	157	jhfggemn44bj	ad266a98-359d-402b-8a93-639a1aaef47f	f	2026-11-27 15:30:16.920873+00	2026-11-27 15:30:16.920873+00	\N	8e35e1db-cd1d-4ef4-8f67-c6de325bc66e
+00000000-0000-0000-0000-000000000000	160	jlbr253z2nle	ad266a98-359d-402b-8a93-639a1aaef47f	f	2026-11-27 16:09:42.919601+00	2026-11-27 16:09:42.919601+00	\N	c65eb625-402c-466c-92ac-33df4c84a816
+00000000-0000-0000-0000-000000000000	161	yf6mijcqxrfx	ad266a98-359d-402b-8a93-639a1aaef47f	f	2026-11-27 16:10:12.241495+00	2026-11-27 16:10:12.241495+00	\N	38e69dbf-b8d7-4613-89c4-2916c4c6e3f5
+00000000-0000-0000-0000-000000000000	167	zshucsdirxwz	ad266a98-359d-402b-8a93-639a1aaef47f	f	2026-12-01 14:10:08.354707+00	2026-12-01 14:10:08.354707+00	\N	24e961c5-a464-4d06-8874-ccd658a6c8b4
+00000000-0000-0000-0000-000000000000	168	qtem64oepeii	ad266a98-359d-402b-8a93-639a1aaef47f	f	2026-12-01 14:10:51.563598+00	2026-12-01 14:10:51.563598+00	\N	7772b806-d057-4d2e-87d5-85dcb77ad6a5
+00000000-0000-0000-0000-000000000000	169	exfxp66q7pni	7b37fc5f-78f3-47bb-81d3-b6d230ba5184	t	2026-12-01 14:13:00.674255+00	2026-12-01 15:49:33.245954+00	\N	f9de75b7-e2c9-466a-b1f8-b5247d3c3c05
+00000000-0000-0000-0000-000000000000	170	3guqxnyrr2jp	7b37fc5f-78f3-47bb-81d3-b6d230ba5184	f	2026-12-01 15:49:33.262946+00	2026-12-01 15:49:33.262946+00	exfxp66q7pni	f9de75b7-e2c9-466a-b1f8-b5247d3c3c05
+00000000-0000-0000-0000-000000000000	137	xyqqr67lhlyp	ad266a98-359d-402b-8a93-639a1aaef47f	t	2026-11-18 18:37:26.275707+00	2026-11-18 23:29:04.382838+00	\N	bcd9d7fe-d3b3-4b1b-ad4c-bf731430a252
 \.
 
 
@@ -6343,6 +6467,7 @@ COPY auth.schema_migrations (version) FROM stdin;
 20260831180000
 20260911120000
 20261030120000
+20261116120000
 \.
 
 
@@ -6367,7 +6492,13 @@ COPY auth.scim_users (id, sso_provider_id, user_id, resource, created_at, update
 --
 
 COPY auth.sessions (id, user_id, created_at, updated_at, factor_id, aal, not_after, refreshed_at, user_agent, ip, tag, oauth_client_id, refresh_token_hmac_key, refresh_token_counter, scopes) FROM stdin;
-d839a5f4-54a3-4df2-a9dd-13ca3105dd90	8394e6ea-f3b3-4089-bba5-4b5a655426a7	2026-11-18 13:04:26.566975+00	2026-11-18 13:04:26.566975+00	\N	aal1	\N	\N	Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:160.0) Gecko/20100101 Firefox/160.0	181.43.149.252	\N	\N	\N	\N	\N
+bcd9d7fe-d3b3-4b1b-ad4c-bf731430a252	ad266a98-359d-402b-8a93-639a1aaef47f	2026-11-18 18:37:26.260927+00	2026-11-27 15:29:47.109716+00	\N	aal1	\N	2026-11-27 15:29:47.109581	Mozilla/5.0 (X11; Linux x86_64; rv:161.0) Gecko/20100101 Firefox/161.0	179.60.90.49	\N	\N	\N	\N	\N
+8e35e1db-cd1d-4ef4-8f67-c6de325bc66e	ad266a98-359d-402b-8a93-639a1aaef47f	2026-11-27 15:30:16.915734+00	2026-11-27 15:30:16.915734+00	\N	aal1	\N	\N	Mozilla/5.0 (X11; Linux x86_64; rv:161.0) Gecko/20100101 Firefox/161.0	179.60.90.49	\N	\N	\N	\N	\N
+c65eb625-402c-466c-92ac-33df4c84a816	ad266a98-359d-402b-8a93-639a1aaef47f	2026-11-27 16:09:42.897016+00	2026-11-27 16:09:42.897016+00	\N	aal1	\N	\N	Mozilla/5.0 (X11; Linux x86_64; rv:161.0) Gecko/20100101 Firefox/161.0	179.60.90.49	\N	\N	\N	\N	\N
+38e69dbf-b8d7-4613-89c4-2916c4c6e3f5	ad266a98-359d-402b-8a93-639a1aaef47f	2026-11-27 16:10:12.239833+00	2026-11-27 16:10:12.239833+00	\N	aal1	\N	\N	Mozilla/5.0 (X11; Linux x86_64; rv:161.0) Gecko/20100101 Firefox/161.0	179.60.90.49	\N	\N	\N	\N	\N
+24e961c5-a464-4d06-8874-ccd658a6c8b4	ad266a98-359d-402b-8a93-639a1aaef47f	2026-12-01 14:10:08.347219+00	2026-12-01 14:10:08.347219+00	\N	aal1	\N	\N	Mozilla/5.0 (X11; Linux x86_64; rv:161.0) Gecko/20100101 Firefox/161.0	179.60.90.49	\N	\N	\N	\N	\N
+7772b806-d057-4d2e-87d5-85dcb77ad6a5	ad266a98-359d-402b-8a93-639a1aaef47f	2026-12-01 14:10:51.554315+00	2026-12-01 14:10:51.554315+00	\N	aal1	\N	\N	Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0	179.60.90.17	\N	\N	\N	\N	\N
+f9de75b7-e2c9-466a-b1f8-b5247d3c3c05	7b37fc5f-78f3-47bb-81d3-b6d230ba5184	2026-12-01 14:13:00.661157+00	2026-12-01 15:49:33.29244+00	\N	aal1	\N	2026-12-01 15:49:33.292331	Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0	179.60.90.17	\N	\N	\N	\N	\N
 \.
 
 
@@ -6392,15 +6523,15 @@ COPY auth.sso_providers (id, resource_id, created_at, updated_at, disabled) FROM
 --
 
 COPY auth.users (instance_id, id, aud, role, email, encrypted_password, email_confirmed_at, invited_at, confirmation_token, confirmation_sent_at, recovery_token, recovery_sent_at, email_change_token_new, email_change, email_change_sent_at, last_sign_in_at, raw_app_meta_data, raw_user_meta_data, is_super_admin, created_at, updated_at, phone, phone_confirmed_at, phone_change, phone_change_token, phone_change_sent_at, email_change_token_current, email_change_confirm_status, banned_until, reauthentication_token, reauthentication_sent_at, is_sso_user, deleted_at, is_anonymous) FROM stdin;
+00000000-0000-0000-0000-000000000000	5d0b78e1-faa1-4d29-a2f7-892a6bd61351	authenticated	authenticated	milyunaideasentela@gmail.com	$2a$06$8LkVjk802yD98waCshpPq.WREOnm7IPxlizMxzkmFaVCOWn6xEWhy	2026-11-25 22:55:28.997584+00	\N	0204cef60d7bbb06949d39684a59c8ab43aa2a25292fda77f3a8d7d3	2026-11-18 00:47:34.143604+00		\N			\N	2026-11-25 22:56:15.581892+00	{"provider": "email", "providers": ["email"]}	{"sub": "5d0b78e1-faa1-4d29-a2f7-892a6bd61351", "email": "milyunaideasentela@gmail.com", "email_verified": false, "phone_verified": false}	\N	2026-11-18 00:47:34.114922+00	2026-11-25 22:56:15.597728+00	\N	\N			\N		0	\N		\N	f	\N	f
 00000000-0000-0000-0000-000000000000	b000e35f-e415-4935-a7cd-bdfe74db24c4	authenticated	authenticated	jea.leyton@duocuc.cl	$2a$10$Rs0IFnn3WfS0wRIy5MXAEOaaullxpCsDfCIQDybfr5vWar9lVxJVS	2026-10-07 17:21:38.87077+00	\N		\N		\N			\N	2026-10-07 17:21:58.113566+00	{"provider": "email", "providers": ["email"]}	{"sub": "b000e35f-e415-4935-a7cd-bdfe74db24c4", "email": "jea.leyton@duocuc.cl", "email_verified": true, "phone_verified": false}	\N	2026-10-07 17:21:30.402204+00	2026-10-07 17:21:58.117041+00	\N	\N			\N		0	\N		\N	f	\N	f
+00000000-0000-0000-0000-000000000000	8394e6ea-f3b3-4089-bba5-4b5a655426a7	authenticated	authenticated	gonzalezpizarrom98@gmail.com	$2a$10$sFHgCg/ceCl7.I0XnvqGLO6RxxCyBWk9CE/pQON.kjFfIF1hxRmxi	2026-11-18 13:03:51.196539+00	\N		\N		\N			\N	2026-11-23 22:47:48.56742+00	{"provider": "email", "providers": ["email"]}	{"sub": "8394e6ea-f3b3-4089-bba5-4b5a655426a7", "email": "gonzalezpizarrom98@gmail.com", "email_verified": true, "phone_verified": false}	\N	2026-11-18 13:03:28.793235+00	2026-11-25 22:54:03.129092+00	\N	\N			\N		0	\N		\N	f	\N	f
 00000000-0000-0000-0000-000000000000	339c3590-377f-46c1-8d50-6944c77fb60a	authenticated	authenticated	matiasgonzalezpizarro@gmail.com	$2a$10$JscE30mSFG2Rjnwe4AmMeut0a9G2A9BE5ErX1HK2PoLsYpxpSpGxy	2026-09-14 19:54:56.647112+00	\N		\N	ffc20ec9eb87b0f788df2ef6c18ed4282b2ceccb7af89c88fa1a76a9	2026-09-14 19:55:26.623043+00			\N	2026-10-23 00:03:07.143038+00	{"provider": "email", "providers": ["email"]}	{"email_verified": true}	\N	2026-09-14 19:54:56.638145+00	2026-10-23 00:03:07.162497+00	\N	\N			\N		0	\N		\N	f	\N	f
 00000000-0000-0000-0000-000000000000	10c6b0e2-faab-4f09-9b4c-aed86db47c7d	authenticated	authenticated	pablo@pablo.cl	$2a$06$yc42sgJ4WR.pT0CyEYDnrOoobFANd4agJ1sC1ntolZj3iUvRoQVCm	2026-09-19 14:44:12.101016+00	\N	21b66b944ac828824c3c0fb8490294633d45cd3d6e4ff3988ef70a52	2026-09-19 14:37:46.823149+00		\N			\N	2026-09-19 14:44:24.173332+00	{"provider": "email", "providers": ["email"]}	{"sub": "10c6b0e2-faab-4f09-9b4c-aed86db47c7d", "email": "pablo@pablo.cl", "email_verified": false, "phone_verified": false}	\N	2026-09-19 14:37:46.780478+00	2026-09-19 14:44:24.191419+00	\N	\N			\N		0	\N		\N	f	\N	f
-00000000-0000-0000-0000-000000000000	ad266a98-359d-402b-8a93-639a1aaef47f	authenticated	authenticated	sm.aravena@duocuc.cl	$2a$10$NxslOaLZ6HYve17z//4.DOnQHu2NfrPQHEgYhb06AE.9Ap2IM1GQi	2026-09-10 11:48:41.374239+00	\N		\N		\N			\N	2026-11-17 23:18:25.119287+00	{"provider": "email", "providers": ["email"]}	{"sub": "ad266a98-359d-402b-8a93-639a1aaef47f", "email": "sm.aravena@duocuc.cl", "email_verified": true, "phone_verified": false}	\N	2026-09-10 11:47:41.845731+00	2026-11-17 23:18:25.12928+00	\N	\N			\N		0	\N		\N	f	\N	f
+00000000-0000-0000-0000-000000000000	ad266a98-359d-402b-8a93-639a1aaef47f	authenticated	authenticated	sm.aravena@duocuc.cl	$2a$10$NxslOaLZ6HYve17z//4.DOnQHu2NfrPQHEgYhb06AE.9Ap2IM1GQi	2026-09-10 11:48:41.374239+00	\N		\N		\N			\N	2026-12-01 14:10:51.550708+00	{"provider": "email", "providers": ["email"]}	{"sub": "ad266a98-359d-402b-8a93-639a1aaef47f", "email": "sm.aravena@duocuc.cl", "email_verified": true, "phone_verified": false}	\N	2026-09-10 11:47:41.845731+00	2026-12-01 14:10:51.565521+00	\N	\N			\N		0	\N		\N	f	\N	f
+00000000-0000-0000-0000-000000000000	7b37fc5f-78f3-47bb-81d3-b6d230ba5184	authenticated	authenticated	yeanleyton6@gmail.com	$2a$10$0N/VoPoRtSAw8UNmFTRIheFq9K3DolQcsN.IMP8W4TXMDJ/auISXy	2026-09-10 11:45:40.003256+00	\N		\N		\N			\N	2026-12-01 14:13:00.658661+00	{"provider": "email", "providers": ["email"]}	{}	\N	2026-09-10 11:42:57.23697+00	2026-12-01 15:49:33.273567+00	\N	\N			\N		0	\N		\N	f	\N	f
 00000000-0000-0000-0000-000000000000	c6e673f9-5c8b-40d2-8d45-f731187eb9d4	authenticated	authenticated	mr.gonzalez@duocuc.cl	$2a$10$j8FeE1I1TAtP9UyhQfdLmeb0zKLIJIaKcyFQjZnWiQ2FO.kjFB8S.	\N	\N	08a9329dce5cdf0b06405db4b8c39e958765bc3f0d1f383c90366006	2026-11-08 14:22:49.885794+00		\N			\N	\N	{"provider": "email", "providers": ["email"]}	{"sub": "c6e673f9-5c8b-40d2-8d45-f731187eb9d4", "email": "mr.gonzalez@duocuc.cl", "email_verified": false, "phone_verified": false}	\N	2026-11-08 14:22:49.845876+00	2026-11-08 14:22:51.35097+00	\N	\N			\N		0	\N		\N	f	\N	f
 00000000-0000-0000-0000-000000000000	f8225130-fa68-4794-a288-dd849c9ab26b	authenticated	authenticated	mregonzalezp@gmail.com	$2a$10$iV9RI4wppeN1TBC.PlE9kurZsefTfSggYFoFkF2rubkuhoM03.6jS	2026-09-15 14:28:55.05527+00	\N		\N		\N			\N	2026-09-15 14:42:06.95996+00	{"provider": "email", "providers": ["email"]}	{"email_verified": true}	\N	2026-09-15 14:28:55.030022+00	2026-09-15 14:42:06.971442+00	\N	\N			\N		0	\N		\N	f	\N	f
-00000000-0000-0000-0000-000000000000	8394e6ea-f3b3-4089-bba5-4b5a655426a7	authenticated	authenticated	gonzalezpizarrom98@gmail.com	$2a$10$sFHgCg/ceCl7.I0XnvqGLO6RxxCyBWk9CE/pQON.kjFfIF1hxRmxi	2026-11-18 13:03:51.196539+00	\N		\N		\N			\N	2026-11-18 13:04:26.566146+00	{"provider": "email", "providers": ["email"]}	{"sub": "8394e6ea-f3b3-4089-bba5-4b5a655426a7", "email": "gonzalezpizarrom98@gmail.com", "email_verified": true, "phone_verified": false}	\N	2026-11-18 13:03:28.793235+00	2026-11-18 13:04:26.581173+00	\N	\N			\N		0	\N		\N	f	\N	f
-00000000-0000-0000-0000-000000000000	5d0b78e1-faa1-4d29-a2f7-892a6bd61351	authenticated	authenticated	milyunaideasentela@gmail.com	$2a$10$K4bns3mU/yYl2A.txDXbZO9dzel5JLbWcqnnfOX3ChkUiVRpmdBJy	\N	\N	0204cef60d7bbb06949d39684a59c8ab43aa2a25292fda77f3a8d7d3	2026-11-18 00:47:34.143604+00		\N			\N	\N	{"provider": "email", "providers": ["email"]}	{"sub": "5d0b78e1-faa1-4d29-a2f7-892a6bd61351", "email": "milyunaideasentela@gmail.com", "email_verified": false, "phone_verified": false}	\N	2026-11-18 00:47:34.114922+00	2026-11-18 00:47:35.855249+00	\N	\N			\N		0	\N		\N	f	\N	f
-00000000-0000-0000-0000-000000000000	7b37fc5f-78f3-47bb-81d3-b6d230ba5184	authenticated	authenticated	yeanleyton6@gmail.com	$2a$10$0N/VoPoRtSAw8UNmFTRIheFq9K3DolQcsN.IMP8W4TXMDJ/auISXy	2026-09-10 11:45:40.003256+00	\N		\N		\N			\N	2026-11-18 13:02:33.387872+00	{"provider": "email", "providers": ["email"]}	{}	\N	2026-09-10 11:42:57.23697+00	2026-11-18 13:02:33.437071+00	\N	\N			\N		0	\N		\N	f	\N	f
 \.
 
 
@@ -6458,9 +6589,35 @@ COPY cron.job_run_details (jobid, runid, job_pid, database, username, command, s
 1	21	3085592	postgres	postgres	 delete from public.reporte_semanal where created_at < now() - interval '60 days' 	succeeded	DELETE 0	2026-11-16 04:00:00.199277+00	2026-11-16 04:00:00.250593+00
 1	25	3303773	postgres	postgres	 delete from public.reporte_semanal where created_at < now() - interval '60 days' 	succeeded	DELETE 0	2026-11-18 04:00:00.192022+00	2026-11-18 04:00:00.244611+00
 3	22	3121047	postgres	postgres	\r\n  select net.http_post(\r\n    url := (select decrypted_secret from vault.decrypted_secrets where name = 'aviso_entrega_project_url')\r\n           || '/functions/v1/aviso-entrega',\r\n    headers := jsonb_build_object(\r\n      'Content-Type', 'application/json',\r\n      'Authorization', 'Bearer ' || (select decrypted_secret from vault.decrypted_secrets where name = 'aviso_entrega_anon_key'),\r\n      'x-cron-secret', (select decrypted_secret from vault.decrypted_secrets where name = 'aviso_entrega_cron_secret')\r\n    ),\r\n    body := '{}'::jsonb\r\n  );\r\n  	succeeded	1 row	2026-11-16 12:00:00.220808+00	2026-11-16 12:00:00.341921+00
+1	37	3979565	postgres	postgres	 delete from public.reporte_semanal where created_at < now() - interval '60 days' 	succeeded	DELETE 0	2026-11-24 04:00:00.190254+00	2026-11-24 04:00:00.24463+00
+5	28	3453724	postgres	postgres	\r\n  select net.http_post(\r\n    url := 'https://skfrensubuiglhlsbvqx.supabase.co/functions/v1/aviso-entrega',\r\n    headers := jsonb_build_object(\r\n      'Content-Type', 'application/json',\r\n      'x-cron-secret', (\r\n        select decrypted_secret\r\n        from vault.decrypted_secrets\r\n        where name = 'CRON_SECRET'\r\n        limit 1\r\n      )\r\n    ),\r\n    body := '{}'::jsonb\r\n  );\r\n  	succeeded	1 row	2026-11-19 12:00:00.19416+00	2026-11-19 12:00:00.27377+00
 1	23	3193081	postgres	postgres	 delete from public.reporte_semanal where created_at < now() - interval '60 days' 	succeeded	DELETE 0	2026-11-17 04:00:00.211234+00	2026-11-17 04:00:00.264349+00
 3	26	3340615	postgres	postgres	\r\n  select net.http_post(\r\n    url := (select decrypted_secret from vault.decrypted_secrets where name = 'aviso_entrega_project_url')\r\n           || '/functions/v1/aviso-entrega',\r\n    headers := jsonb_build_object(\r\n      'Content-Type', 'application/json',\r\n      'Authorization', 'Bearer ' || (select decrypted_secret from vault.decrypted_secrets where name = 'aviso_entrega_anon_key'),\r\n      'x-cron-secret', (select decrypted_secret from vault.decrypted_secrets where name = 'aviso_entrega_cron_secret')\r\n    ),\r\n    body := '{}'::jsonb\r\n  );\r\n  	succeeded	1 row	2026-11-18 12:00:00.205116+00	2026-11-18 12:00:00.319166+00
+5	36	3904207	postgres	postgres	\r\n  select net.http_post(\r\n    url := 'https://skfrensubuiglhlsbvqx.supabase.co/functions/v1/aviso-entrega',\r\n    headers := jsonb_build_object(\r\n      'Content-Type', 'application/json',\r\n      'x-cron-secret', (\r\n        select decrypted_secret\r\n        from vault.decrypted_secrets\r\n        where name = 'CRON_SECRET'\r\n        limit 1\r\n      )\r\n    ),\r\n    body := '{}'::jsonb\r\n  );\r\n  	succeeded	1 row	2026-11-23 12:00:00.190899+00	2026-11-23 12:00:00.290258+00
 3	24	3229927	postgres	postgres	\r\n  select net.http_post(\r\n    url := (select decrypted_secret from vault.decrypted_secrets where name = 'aviso_entrega_project_url')\r\n           || '/functions/v1/aviso-entrega',\r\n    headers := jsonb_build_object(\r\n      'Content-Type', 'application/json',\r\n      'Authorization', 'Bearer ' || (select decrypted_secret from vault.decrypted_secrets where name = 'aviso_entrega_anon_key'),\r\n      'x-cron-secret', (select decrypted_secret from vault.decrypted_secrets where name = 'aviso_entrega_cron_secret')\r\n    ),\r\n    body := '{}'::jsonb\r\n  );\r\n  	succeeded	1 row	2026-11-17 12:00:00.204742+00	2026-11-17 12:00:00.309834+00
+1	33	3754060	postgres	postgres	 delete from public.reporte_semanal where created_at < now() - interval '60 days' 	succeeded	DELETE 0	2026-11-22 04:00:00.193402+00	2026-11-22 04:00:00.247191+00
+1	31	3641321	postgres	postgres	 delete from public.reporte_semanal where created_at < now() - interval '60 days' 	succeeded	DELETE 0	2026-11-21 04:00:00.181104+00	2026-11-21 04:00:00.230435+00
+1	29	3528791	postgres	postgres	 delete from public.reporte_semanal where created_at < now() - interval '60 days' 	succeeded	DELETE 0	2026-11-20 04:00:00.190166+00	2026-11-20 04:00:00.241261+00
+1	27	3415996	postgres	postgres	 delete from public.reporte_semanal where created_at < now() - interval '60 days' 	succeeded	DELETE 0	2026-11-19 04:00:00.196296+00	2026-11-19 04:00:00.248439+00
+1	35	3866545	postgres	postgres	 delete from public.reporte_semanal where created_at < now() - interval '60 days' 	succeeded	DELETE 0	2026-11-23 04:00:00.197548+00	2026-11-23 04:00:00.254199+00
+5	30	3566379	postgres	postgres	\r\n  select net.http_post(\r\n    url := 'https://skfrensubuiglhlsbvqx.supabase.co/functions/v1/aviso-entrega',\r\n    headers := jsonb_build_object(\r\n      'Content-Type', 'application/json',\r\n      'x-cron-secret', (\r\n        select decrypted_secret\r\n        from vault.decrypted_secrets\r\n        where name = 'CRON_SECRET'\r\n        limit 1\r\n      )\r\n    ),\r\n    body := '{}'::jsonb\r\n  );\r\n  	succeeded	1 row	2026-11-20 12:00:00.18811+00	2026-11-20 12:00:00.296248+00
+5	32	3678952	postgres	postgres	\r\n  select net.http_post(\r\n    url := 'https://skfrensubuiglhlsbvqx.supabase.co/functions/v1/aviso-entrega',\r\n    headers := jsonb_build_object(\r\n      'Content-Type', 'application/json',\r\n      'x-cron-secret', (\r\n        select decrypted_secret\r\n        from vault.decrypted_secrets\r\n        where name = 'CRON_SECRET'\r\n        limit 1\r\n      )\r\n    ),\r\n    body := '{}'::jsonb\r\n  );\r\n  	succeeded	1 row	2026-11-21 12:00:00.198693+00	2026-11-21 12:00:00.308042+00
+5	34	3791639	postgres	postgres	\r\n  select net.http_post(\r\n    url := 'https://skfrensubuiglhlsbvqx.supabase.co/functions/v1/aviso-entrega',\r\n    headers := jsonb_build_object(\r\n      'Content-Type', 'application/json',\r\n      'x-cron-secret', (\r\n        select decrypted_secret\r\n        from vault.decrypted_secrets\r\n        where name = 'CRON_SECRET'\r\n        limit 1\r\n      )\r\n    ),\r\n    body := '{}'::jsonb\r\n  );\r\n  	succeeded	1 row	2026-11-22 12:00:00.192315+00	2026-11-22 12:00:00.302249+00
+5	40	4130138	postgres	postgres	\r\n  select net.http_post(\r\n    url := 'https://skfrensubuiglhlsbvqx.supabase.co/functions/v1/aviso-entrega',\r\n    headers := jsonb_build_object(\r\n      'Content-Type', 'application/json',\r\n      'x-cron-secret', (\r\n        select decrypted_secret\r\n        from vault.decrypted_secrets\r\n        where name = 'CRON_SECRET'\r\n        limit 1\r\n      )\r\n    ),\r\n    body := '{}'::jsonb\r\n  );\r\n  	succeeded	1 row	2026-11-25 12:00:00.182738+00	2026-11-25 12:00:00.284196+00
+5	38	4017183	postgres	postgres	\r\n  select net.http_post(\r\n    url := 'https://skfrensubuiglhlsbvqx.supabase.co/functions/v1/aviso-entrega',\r\n    headers := jsonb_build_object(\r\n      'Content-Type', 'application/json',\r\n      'x-cron-secret', (\r\n        select decrypted_secret\r\n        from vault.decrypted_secrets\r\n        where name = 'CRON_SECRET'\r\n        limit 1\r\n      )\r\n    ),\r\n    body := '{}'::jsonb\r\n  );\r\n  	succeeded	1 row	2026-11-24 12:00:00.186063+00	2026-11-24 12:00:00.298027+00
+1	39	4092519	postgres	postgres	 delete from public.reporte_semanal where created_at < now() - interval '60 days' 	succeeded	DELETE 0	2026-11-25 04:00:00.202866+00	2026-11-25 04:00:00.251456+00
+1	41	11522	postgres	postgres	 delete from public.reporte_semanal where created_at < now() - interval '60 days' 	succeeded	DELETE 0	2026-11-26 04:00:00.18712+00	2026-11-26 04:00:00.239783+00
+5	46	274726	postgres	postgres	\r\n  select net.http_post(\r\n    url := 'https://skfrensubuiglhlsbvqx.supabase.co/functions/v1/aviso-entrega',\r\n    headers := jsonb_build_object(\r\n      'Content-Type', 'application/json',\r\n      'x-cron-secret', (\r\n        select decrypted_secret\r\n        from vault.decrypted_secrets\r\n        where name = 'CRON_SECRET'\r\n        limit 1\r\n      )\r\n    ),\r\n    body := '{}'::jsonb\r\n  );\r\n  	succeeded	1 row	2026-11-28 12:00:00.207101+00	2026-11-28 12:00:00.315947+00
+5	42	49124	postgres	postgres	\r\n  select net.http_post(\r\n    url := 'https://skfrensubuiglhlsbvqx.supabase.co/functions/v1/aviso-entrega',\r\n    headers := jsonb_build_object(\r\n      'Content-Type', 'application/json',\r\n      'x-cron-secret', (\r\n        select decrypted_secret\r\n        from vault.decrypted_secrets\r\n        where name = 'CRON_SECRET'\r\n        limit 1\r\n      )\r\n    ),\r\n    body := '{}'::jsonb\r\n  );\r\n  	succeeded	1 row	2026-11-26 12:00:00.196499+00	2026-11-26 12:00:00.299241+00
+5	52	612472	postgres	postgres	\r\n  select net.http_post(\r\n    url := 'https://skfrensubuiglhlsbvqx.supabase.co/functions/v1/aviso-entrega',\r\n    headers := jsonb_build_object(\r\n      'Content-Type', 'application/json',\r\n      'x-cron-secret', (\r\n        select decrypted_secret\r\n        from vault.decrypted_secrets\r\n        where name = 'CRON_SECRET'\r\n        limit 1\r\n      )\r\n    ),\r\n    body := '{}'::jsonb\r\n  );\r\n  	succeeded	1 row	2026-12-01 12:00:00.183342+00	2026-12-01 12:00:00.287093+00
+1	43	124044	postgres	postgres	 delete from public.reporte_semanal where created_at < now() - interval '60 days' 	succeeded	DELETE 0	2026-11-27 04:00:00.183791+00	2026-11-27 04:00:00.234627+00
+5	50	499850	postgres	postgres	\r\n  select net.http_post(\r\n    url := 'https://skfrensubuiglhlsbvqx.supabase.co/functions/v1/aviso-entrega',\r\n    headers := jsonb_build_object(\r\n      'Content-Type', 'application/json',\r\n      'x-cron-secret', (\r\n        select decrypted_secret\r\n        from vault.decrypted_secrets\r\n        where name = 'CRON_SECRET'\r\n        limit 1\r\n      )\r\n    ),\r\n    body := '{}'::jsonb\r\n  );\r\n  	succeeded	1 row	2026-11-30 12:00:00.198388+00	2026-11-30 12:00:00.309874+00
+1	47	349672	postgres	postgres	 delete from public.reporte_semanal where created_at < now() - interval '60 days' 	succeeded	DELETE 0	2026-11-29 04:00:00.196573+00	2026-11-29 04:00:00.253383+00
+5	44	161740	postgres	postgres	\r\n  select net.http_post(\r\n    url := 'https://skfrensubuiglhlsbvqx.supabase.co/functions/v1/aviso-entrega',\r\n    headers := jsonb_build_object(\r\n      'Content-Type', 'application/json',\r\n      'x-cron-secret', (\r\n        select decrypted_secret\r\n        from vault.decrypted_secrets\r\n        where name = 'CRON_SECRET'\r\n        limit 1\r\n      )\r\n    ),\r\n    body := '{}'::jsonb\r\n  );\r\n  	succeeded	1 row	2026-11-27 12:00:00.195403+00	2026-11-27 12:00:00.313253+00
+1	45	237125	postgres	postgres	 delete from public.reporte_semanal where created_at < now() - interval '60 days' 	succeeded	DELETE 0	2026-11-28 04:00:00.206564+00	2026-11-28 04:00:00.26007+00
+5	48	387283	postgres	postgres	\r\n  select net.http_post(\r\n    url := 'https://skfrensubuiglhlsbvqx.supabase.co/functions/v1/aviso-entrega',\r\n    headers := jsonb_build_object(\r\n      'Content-Type', 'application/json',\r\n      'x-cron-secret', (\r\n        select decrypted_secret\r\n        from vault.decrypted_secrets\r\n        where name = 'CRON_SECRET'\r\n        limit 1\r\n      )\r\n    ),\r\n    body := '{}'::jsonb\r\n  );\r\n  	succeeded	1 row	2026-11-29 12:00:00.189941+00	2026-11-29 12:00:00.298343+00
+1	51	574813	postgres	postgres	 delete from public.reporte_semanal where created_at < now() - interval '60 days' 	succeeded	DELETE 0	2026-12-01 04:00:00.187168+00	2026-12-01 04:00:00.240249+00
+1	49	462225	postgres	postgres	 delete from public.reporte_semanal where created_at < now() - interval '60 days' 	succeeded	DELETE 0	2026-11-30 04:00:00.203542+00	2026-11-30 04:00:00.25301+00
 \.
 
 
@@ -6474,6 +6631,7 @@ COPY public.categoria_prenda (id_categoria, nombre, icono, color) FROM stdin;
 3	Buzos Escolares	jacket	var(--orange)
 13	Poleron	shirt	var(--pink)
 14	Polerón	jacket	var(--purple)
+15	Parkas	jacket	var(--green)
 \.
 
 
@@ -6483,6 +6641,9 @@ COPY public.categoria_prenda (id_categoria, nombre, icono, color) FROM stdin;
 
 COPY public.cliente (id_cli, nom_cli, num_cli, correo_cli, created_at) FROM stdin;
 9	Matias González	935201773	\N	2026-11-17 22:43:17.67674+00
+10	Maria Jesus	912345678	\N	2026-11-18 18:39:33.0715+00
+11	juan perez	987654321	\N	2026-11-18 18:40:51.475764+00
+12	Aida Gonzalez	962457561	\N	2026-11-25 23:03:31.743694+00
 \.
 
 
@@ -6491,7 +6652,10 @@ COPY public.cliente (id_cli, nom_cli, num_cli, correo_cli, created_at) FROM stdi
 --
 
 COPY public.detalle_pedido (id_detalle, cant_prendas, tipo_prenda, obs_detalle, id_pedido, talla, precio) FROM stdin;
-17	1	Polera	\N	14	L	20000
+18	2	gorra	color verde	15	5xl	10000
+21	1	mochila	Mochila con bordado de gatito	18	\N	25000
+22	1	Buzo Escolar	Colegio Santa Ana	19	8	250
+23	1	Gorro	Gorro con bordado de gatito	20	\N	15000
 \.
 
 
@@ -6508,7 +6672,10 @@ COPY public.detalle_servicio (id_detalle, id_servicio, tipo_servicio, precio, ob
 --
 
 COPY public.pedido (id_pedido, fec_ini, fec_ter, id_cli, estado_pedido, calendar_event_id, created_at, id_usu_responsable, abono) FROM stdin;
-14	2026-11-18	2026-11-20	9	pendiente	\N	2026-11-18 13:08:17.73147+00	\N	0
+15	2026-10-07	2027-01-01	10	pendiente	\N	2026-11-18 18:39:33.346781+00	\N	5000
+18	2026-11-23	2026-11-25	9	en progreso	\N	2026-11-23 22:48:44.40716+00	\N	0
+19	2026-11-03	2026-11-27	12	en progreso	\N	2026-11-25 23:03:32.072227+00	\N	38000
+20	2026-11-27	2026-11-29	11	listo	\N	2026-11-27 15:17:40.988756+00	\N	0
 \.
 
 
@@ -6517,7 +6684,6 @@ COPY public.pedido (id_pedido, fec_ini, fec_ter, id_cli, estado_pedido, calendar
 --
 
 COPY public.precio_prenda (id_precio, talla, precio, created_at, id_categoria) FROM stdin;
-1	Talla 4	8000	2026-09-18 20:06:03.808441+00	1
 2	Talla 6 y 8	10000	2026-09-18 20:06:03.808441+00	1
 3	Talla 10 y 12	11000	2026-09-18 20:06:03.808441+00	1
 4	Talla 14 y 16	12500	2026-09-18 20:06:03.808441+00	1
@@ -6538,6 +6704,9 @@ COPY public.precio_prenda (id_precio, talla, precio, created_at, id_categoria) F
 20	Talla L-XL	28000	2026-09-18 20:06:03.808441+00	3
 21	Talla 2XL	30000	2026-09-18 20:06:03.808441+00	3
 15	Talla 4	17000	2026-09-18 20:06:03.808441+00	3
+26	M	35000	2026-11-25 23:06:09.634526+00	15
+1	Talla 4	10000	2026-09-18 20:06:03.808441+00	1
+27	XL	40000	2026-12-01 10:37:54.810949+00	15
 \.
 
 
@@ -6556,6 +6725,21 @@ COPY public.reporte_semanal (id_reporte, fecha_desde, fecha_hasta, metricas, con
 8	2026-10-30 20:55:16.449+00	2026-11-06 20:55:16.449+00	{"periodo": {"desde": "2026-10-30T20:55:16.449Z", "hasta": "2026-11-06T20:55:16.449Z"}, "semana_actual": {"pedidos": {"creados": 0, "top_prendas": [], "monto_estimado": 0, "abonos_recibidos": 0, "prendas_encargadas": 0}, "clientes": {"con_pedidos": 0, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "Jean Paul", "terminados": 0, "pendientes_actuales": 1}, {"rol": "Cortadora", "nombre": "Trabajador", "terminados": 0, "pendientes_actuales": 4}, {"rol": "Operaria", "nombre": "Matias", "terminados": 0, "pendientes_actuales": 7}, {"rol": "Cortadora", "nombre": "smolenks", "terminados": 0, "pendientes_actuales": 6}], "cambios_de_estado": 1, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}, "estado_actual": {"pedidos_atrasados": 6, "pedidos_por_estado": {"listo": 1, "pendiente": 6, "en progreso": 1}, "trabajos_por_estado": {"pendiente": 17, "terminado": 6, "en progreso": 1}}}, "semana_anterior": {"pedidos": {"creados": 0, "top_prendas": [], "monto_estimado": 0, "abonos_recibidos": 0, "prendas_encargadas": 0}, "clientes": {"con_pedidos": 0, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "Jean Paul", "terminados": 0, "pendientes_actuales": 1}, {"rol": "Cortadora", "nombre": "Trabajador", "terminados": 0, "pendientes_actuales": 4}, {"rol": "Operaria", "nombre": "Matias", "terminados": 0, "pendientes_actuales": 7}, {"rol": "Cortadora", "nombre": "smolenks", "terminados": 0, "pendientes_actuales": 6}], "cambios_de_estado": 0, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}}}	\N	\N	error	Gemini respondió 503: {\n  "error": {\n    "code": 503,\n    "message": "This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.",\n    "status": "UNAVAILABLE"\n  }\n}\n	7b37fc5f-78f3-47bb-81d3-b6d230ba5184	2026-11-06 20:55:19.954214+00
 9	2026-10-30 21:00:47.683+00	2026-11-06 21:00:47.683+00	{"periodo": {"desde": "2026-10-30T21:00:47.683Z", "hasta": "2026-11-06T21:00:47.683Z"}, "semana_actual": {"pedidos": {"creados": 0, "top_prendas": [], "monto_estimado": 0, "abonos_recibidos": 0, "prendas_encargadas": 0}, "clientes": {"con_pedidos": 0, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "Jean Paul", "terminados": 0, "pendientes_actuales": 1}, {"rol": "Cortadora", "nombre": "Trabajador", "terminados": 0, "pendientes_actuales": 4}, {"rol": "Operaria", "nombre": "Matias", "terminados": 0, "pendientes_actuales": 7}, {"rol": "Cortadora", "nombre": "smolenks", "terminados": 0, "pendientes_actuales": 6}], "cambios_de_estado": 1, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}, "estado_actual": {"pedidos_atrasados": 6, "pedidos_por_estado": {"listo": 1, "pendiente": 6, "en progreso": 1}, "trabajos_por_estado": {"pendiente": 17, "terminado": 6, "en progreso": 1}}}, "semana_anterior": {"pedidos": {"creados": 0, "top_prendas": [], "monto_estimado": 0, "abonos_recibidos": 0, "prendas_encargadas": 0}, "clientes": {"con_pedidos": 0, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "Jean Paul", "terminados": 0, "pendientes_actuales": 1}, {"rol": "Cortadora", "nombre": "Trabajador", "terminados": 0, "pendientes_actuales": 4}, {"rol": "Operaria", "nombre": "Matias", "terminados": 0, "pendientes_actuales": 7}, {"rol": "Cortadora", "nombre": "smolenks", "terminados": 0, "pendientes_actuales": 6}], "cambios_de_estado": 0, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}}}	\N	\N	error	Gemini respondió 503: {\n  "error": {\n    "code": 503,\n    "message": "This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.",\n    "status": "UNAVAILABLE"\n  }\n}\n	7b37fc5f-78f3-47bb-81d3-b6d230ba5184	2026-11-06 21:00:50.706113+00
 10	2026-11-10 23:17:35.592+00	2026-11-17 23:17:35.592+00	{"periodo": {"desde": "2026-11-10T23:17:35.592Z", "hasta": "2026-11-17T23:17:35.592Z"}, "semana_actual": {"pedidos": {"creados": 1, "top_prendas": [{"cantidad": 1, "tipo_prenda": "Polera"}], "monto_estimado": 15000, "abonos_recibidos": 0, "prendas_encargadas": 1}, "clientes": {"con_pedidos": 1, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}], "cambios_de_estado": 0, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}, "estado_actual": {"pedidos_atrasados": 0, "pedidos_por_estado": {"pendiente": 1}, "trabajos_por_estado": {"pendiente": 2}}}, "semana_anterior": {"pedidos": {"creados": 0, "top_prendas": [], "monto_estimado": 0, "abonos_recibidos": 0, "prendas_encargadas": 0}, "clientes": {"con_pedidos": 0, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}], "cambios_de_estado": 0, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}}}	\N	\N	error	Gemini respondió 503: {\n  "error": {\n    "code": 503,\n    "message": "This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.",\n    "status": "UNAVAILABLE"\n  }\n}\n	7b37fc5f-78f3-47bb-81d3-b6d230ba5184	2026-11-17 23:17:40.133613+00
+11	2026-11-11 21:53:30.777+00	2026-11-18 21:53:30.777+00	{"periodo": {"desde": "2026-11-11T21:53:30.777Z", "hasta": "2026-11-18T21:53:30.777Z"}, "semana_actual": {"pedidos": {"creados": 3, "top_prendas": [{"cantidad": 2, "tipo_prenda": "gorra"}, {"cantidad": 1, "tipo_prenda": "Polera"}, {"cantidad": 1, "tipo_prenda": "mochila"}], "monto_estimado": 65000, "abonos_recibidos": 5000, "prendas_encargadas": 4}, "clientes": {"con_pedidos": 3, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Matias", "terminados": 0, "pendientes_actuales": 4}], "cambios_de_estado": 2, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}, "estado_actual": {"pedidos_atrasados": 1, "pedidos_por_estado": {"pendiente": 3}, "trabajos_por_estado": {"pendiente": 4, "en progreso": 2}}}, "semana_anterior": {"pedidos": {"creados": 0, "top_prendas": [], "monto_estimado": 0, "abonos_recibidos": 0, "prendas_encargadas": 0}, "clientes": {"con_pedidos": 0, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Matias", "terminados": 0, "pendientes_actuales": 4}], "cambios_de_estado": 0, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}}}	\N	\N	error	Gemini respondió 503: {\n  "error": {\n    "code": 503,\n    "message": "This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.",\n    "status": "UNAVAILABLE"\n  }\n}\n	8394e6ea-f3b3-4089-bba5-4b5a655426a7	2026-11-18 21:53:36.718679+00
+12	2026-11-11 23:25:34.964+00	2026-11-18 23:25:34.964+00	{"periodo": {"desde": "2026-11-11T23:25:34.964Z", "hasta": "2026-11-18T23:25:34.964Z"}, "semana_actual": {"pedidos": {"creados": 3, "top_prendas": [{"cantidad": 2, "tipo_prenda": "gorra"}, {"cantidad": 1, "tipo_prenda": "Polera"}, {"cantidad": 1, "tipo_prenda": "mochila"}], "monto_estimado": 65000, "abonos_recibidos": 5000, "prendas_encargadas": 4}, "clientes": {"con_pedidos": 3, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Matias", "terminados": 0, "pendientes_actuales": 4}], "cambios_de_estado": 2, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}, "estado_actual": {"pedidos_atrasados": 1, "pedidos_por_estado": {"pendiente": 3}, "trabajos_por_estado": {"pendiente": 4, "en progreso": 2}}}, "semana_anterior": {"pedidos": {"creados": 0, "top_prendas": [], "monto_estimado": 0, "abonos_recibidos": 0, "prendas_encargadas": 0}, "clientes": {"con_pedidos": 0, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Matias", "terminados": 0, "pendientes_actuales": 4}], "cambios_de_estado": 0, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}}}	\N	\N	error	Gemini respondió 503: {\n  "error": {\n    "code": 503,\n    "message": "This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.",\n    "status": "UNAVAILABLE"\n  }\n}\n	8394e6ea-f3b3-4089-bba5-4b5a655426a7	2026-11-18 23:25:38.927473+00
+13	2026-11-12 10:55:08.194+00	2026-11-19 10:55:08.194+00	{"periodo": {"desde": "2026-11-12T10:55:08.194Z", "hasta": "2026-11-19T10:55:08.194Z"}, "semana_actual": {"pedidos": {"creados": 3, "top_prendas": [{"cantidad": 2, "tipo_prenda": "gorra"}, {"cantidad": 1, "tipo_prenda": "Polera"}, {"cantidad": 1, "tipo_prenda": "mochila"}], "monto_estimado": 65000, "abonos_recibidos": 5000, "prendas_encargadas": 4}, "clientes": {"con_pedidos": 3, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Matias", "terminados": 0, "pendientes_actuales": 4}], "cambios_de_estado": 2, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}, "estado_actual": {"pedidos_atrasados": 1, "pedidos_por_estado": {"pendiente": 3}, "trabajos_por_estado": {"pendiente": 4, "en progreso": 2}}}, "semana_anterior": {"pedidos": {"creados": 0, "top_prendas": [], "monto_estimado": 0, "abonos_recibidos": 0, "prendas_encargadas": 0}, "clientes": {"con_pedidos": 0, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Matias", "terminados": 0, "pendientes_actuales": 4}], "cambios_de_estado": 0, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}}}	{"resumen": "Durante esta semana se reactivaron las ventas con 3 nuevos pedidos por un monto estimado de $65.000 CLP y 4 prendas encargadas, superando la semana previa sin registros. No obstante, no se completaron trabajos terminados y persiste un pedido atrasado en el taller. Se mantiene una carga de 6 trabajos pendientes distribuidos entre el equipo.", "riesgos": ["Insatisfacción o pérdida de clientes por acumulación de retrasos, existiendo ya 1 pedido atrasado y ningún trabajo terminado durante la semana.", "Riesgo de incobrabilidad o problemas de flujo al haber recibido solo $5.000 CLP de abono frente a un monto comprometido de $65.000 CLP."], "hallazgos": [{"tipo": "positivo", "titulo": "Reactivación de pedidos", "detalle": "Se registraron 3 pedidos de clientes nuevos por $65.000 CLP y 4 prendas (2 gorras, 1 polera y 1 mochila), a diferencia de la semana previa que no tuvo movimiento."}, {"tipo": "alerta", "titulo": "Bajo porcentaje de abonos recibidos", "detalle": "Del total de $65.000 CLP estimados en pedidos, solo se han recaudado $5.000 CLP como abono inicial, restando $60.000 CLP por cobrar."}, {"tipo": "alerta", "titulo": "Estancamiento en trabajos terminados y retraso actual", "detalle": "Tanto Jean como Matías registran 0 trabajos terminados en la semana, acumulando 6 trabajos pendientes en total (4 pendientes y 2 en progreso) y 1 pedido que ya figura atrasado."}, {"tipo": "neutral", "titulo": "Inactividad en servicios de costura", "detalle": "El área de servicios no generó ingresos ni nuevos encargos en el período, manteniéndose en 0 al igual que la semana anterior."}], "recomendaciones": ["Revisar con urgencia el pedido atrasado para destrabar su confección y coordinar su entrega inmediata.", "Redistribuir las tareas pendientes, considerando que Matías concentra 4 de los 6 trabajos pendientes actuales y Jean tiene 2.", "Exigir un porcentaje mayor de abono al momento de ingresar el pedido para asegurar el flujo de caja y comprometer al cliente."]}	gemini-3.8-flash	ok	\N	8394e6ea-f3b3-4089-bba5-4b5a655426a7	2026-11-19 10:56:30.266395+00
+14	2026-11-14 23:25:43.042+00	2026-11-21 23:25:43.042+00	{"periodo": {"desde": "2026-11-14T23:25:43.042Z", "hasta": "2026-11-21T23:25:43.042Z"}, "semana_actual": {"pedidos": {"creados": 3, "top_prendas": [{"cantidad": 2, "tipo_prenda": "gorra"}, {"cantidad": 1, "tipo_prenda": "Polera"}, {"cantidad": 1, "tipo_prenda": "mochila"}], "monto_estimado": 65000, "abonos_recibidos": 5000, "prendas_encargadas": 4}, "clientes": {"con_pedidos": 3, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Matias", "terminados": 0, "pendientes_actuales": 4}], "cambios_de_estado": 2, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}, "estado_actual": {"pedidos_atrasados": 2, "pedidos_por_estado": {"pendiente": 3}, "trabajos_por_estado": {"pendiente": 4, "en progreso": 2}}}, "semana_anterior": {"pedidos": {"creados": 0, "top_prendas": [], "monto_estimado": 0, "abonos_recibidos": 0, "prendas_encargadas": 0}, "clientes": {"con_pedidos": 0, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Matias", "terminados": 0, "pendientes_actuales": 4}], "cambios_de_estado": 0, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}}}	{"resumen": "Esta semana se reactivaron los pedidos con 3 nuevas solicitudes por un valor estimado de $65.000 CLP y 4 prendas encargadas, superando la semana anterior sin ingresos. Sin embargo, no se registraron trabajos terminados y actualmente se registran 2 pedidos atrasados. Además, solo se recaudaron $5.000 CLP en abonos, dejando un saldo relevante por cobrar.", "riesgos": ["Incumplimiento grave en los plazos de entrega que afecte la reputación con los clientes al tener dos tercios de los pedidos atrasados.", "Riesgo de liquidez y no pago al iniciar confecciones con solo $5.000 CLP recaudados de los $65.000 CLP comprometidos."], "hallazgos": [{"tipo": "positivo", "titulo": "Ingreso de nuevos pedidos", "detalle": "Se crearon 3 pedidos que suman 4 prendas (2 gorras, 1 polera y 1 mochila) por $65.000 CLP estimados, frente a 0 pedidos la semana anterior."}, {"tipo": "alerta", "titulo": "Acumulación de trabajos y pedidos atrasados", "detalle": "No hubo trabajos terminados en la semana y el estado actual reporta 2 pedidos atrasados de un total de 3 pendientes, sumando 6 trabajos en taller (4 pendientes y 2 en progreso)."}, {"tipo": "alerta", "titulo": "Baja recaudación de abonos iniciales", "detalle": "De los $65.000 CLP estimados solo se han recibido $5.000 CLP en abonos, manteniendo una cuenta por cobrar de $60.000 CLP."}, {"tipo": "neutral", "titulo": "Servicios de costura detenidos", "detalle": "No se generaron ingresos ni solicitudes por servicios de costura durante esta semana ni la anterior."}], "recomendaciones": ["Priorizar de inmediato la confección de los 2 pedidos atrasados para evitar reclamos de los clientes.", "Reorganizar la carga de producción entre Matías (4 pendientes) y Jean (2 pendientes) para cerrar los 2 trabajos en progreso.", "Exigir un abono inicial mayor al momento de tomar pedidos para asegurar el flujo de caja del taller."]}	gemini-3.8-flash	ok	\N	8394e6ea-f3b3-4089-bba5-4b5a655426a7	2026-11-21 23:26:27.132003+00
+15	2026-11-16 16:37:48.763+00	2026-11-23 16:37:48.763+00	{"periodo": {"desde": "2026-11-16T16:37:48.763Z", "hasta": "2026-11-23T16:37:48.763Z"}, "semana_actual": {"pedidos": {"creados": 3, "top_prendas": [{"cantidad": 2, "tipo_prenda": "gorra"}, {"cantidad": 1, "tipo_prenda": "Polera"}, {"cantidad": 1, "tipo_prenda": "mochila"}], "monto_estimado": 65000, "abonos_recibidos": 5000, "prendas_encargadas": 4}, "clientes": {"con_pedidos": 3, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Matias", "terminados": 0, "pendientes_actuales": 4}], "cambios_de_estado": 2, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}, "estado_actual": {"pedidos_atrasados": 2, "pedidos_por_estado": {"pendiente": 3}, "trabajos_por_estado": {"pendiente": 4, "en progreso": 2}}}, "semana_anterior": {"pedidos": {"creados": 0, "top_prendas": [], "monto_estimado": 0, "abonos_recibidos": 0, "prendas_encargadas": 0}, "clientes": {"con_pedidos": 0, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Matias", "terminados": 0, "pendientes_actuales": 4}], "cambios_de_estado": 0, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}}}	\N	\N	error	Gemini respondió 503: {\n  "error": {\n    "code": 503,\n    "message": "This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.",\n    "status": "UNAVAILABLE"\n  }\n}\n	7b37fc5f-78f3-47bb-81d3-b6d230ba5184	2026-11-23 16:37:50.0928+00
+16	2026-11-16 17:06:11.091+00	2026-11-23 17:06:11.091+00	{"periodo": {"desde": "2026-11-16T17:06:11.091Z", "hasta": "2026-11-23T17:06:11.091Z"}, "semana_actual": {"pedidos": {"creados": 3, "top_prendas": [{"cantidad": 2, "tipo_prenda": "gorra"}, {"cantidad": 1, "tipo_prenda": "Polera"}, {"cantidad": 1, "tipo_prenda": "mochila"}], "monto_estimado": 65000, "abonos_recibidos": 5000, "prendas_encargadas": 4}, "clientes": {"con_pedidos": 3, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Matias", "terminados": 0, "pendientes_actuales": 4}], "cambios_de_estado": 2, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}, "estado_actual": {"pedidos_atrasados": 2, "pedidos_por_estado": {"pendiente": 3}, "trabajos_por_estado": {"pendiente": 4, "en progreso": 2}}}, "semana_anterior": {"pedidos": {"creados": 0, "top_prendas": [], "monto_estimado": 0, "abonos_recibidos": 0, "prendas_encargadas": 0}, "clientes": {"con_pedidos": 0, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Matias", "terminados": 0, "pendientes_actuales": 4}], "cambios_de_estado": 0, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}}}	\N	\N	error	Gemini respondió 503: {\n  "error": {\n    "code": 503,\n    "message": "This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.",\n    "status": "UNAVAILABLE"\n  }\n}\n	7b37fc5f-78f3-47bb-81d3-b6d230ba5184	2026-11-23 17:06:12.792417+00
+17	2026-11-16 17:06:30.197+00	2026-11-23 17:06:30.197+00	{"periodo": {"desde": "2026-11-16T17:06:30.197Z", "hasta": "2026-11-23T17:06:30.197Z"}, "semana_actual": {"pedidos": {"creados": 3, "top_prendas": [{"cantidad": 2, "tipo_prenda": "gorra"}, {"cantidad": 1, "tipo_prenda": "Polera"}, {"cantidad": 1, "tipo_prenda": "mochila"}], "monto_estimado": 65000, "abonos_recibidos": 5000, "prendas_encargadas": 4}, "clientes": {"con_pedidos": 3, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Matias", "terminados": 0, "pendientes_actuales": 4}], "cambios_de_estado": 2, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}, "estado_actual": {"pedidos_atrasados": 2, "pedidos_por_estado": {"pendiente": 3}, "trabajos_por_estado": {"pendiente": 4, "en progreso": 2}}}, "semana_anterior": {"pedidos": {"creados": 0, "top_prendas": [], "monto_estimado": 0, "abonos_recibidos": 0, "prendas_encargadas": 0}, "clientes": {"con_pedidos": 0, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Matias", "terminados": 0, "pendientes_actuales": 4}], "cambios_de_estado": 0, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}}}	\N	\N	error	Gemini respondió 503: {\n  "error": {\n    "code": 503,\n    "message": "This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.",\n    "status": "UNAVAILABLE"\n  }\n}\n	7b37fc5f-78f3-47bb-81d3-b6d230ba5184	2026-11-23 17:06:32.210047+00
+18	2026-11-16 22:41:36.519+00	2026-11-23 22:41:36.519+00	{"periodo": {"desde": "2026-11-16T22:41:36.519Z", "hasta": "2026-11-23T22:41:36.519Z"}, "semana_actual": {"pedidos": {"creados": 3, "top_prendas": [{"cantidad": 2, "tipo_prenda": "gorra"}, {"cantidad": 1, "tipo_prenda": "Polera"}, {"cantidad": 1, "tipo_prenda": "mochila"}], "monto_estimado": 65000, "abonos_recibidos": 5000, "prendas_encargadas": 4}, "clientes": {"con_pedidos": 3, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Matias", "terminados": 0, "pendientes_actuales": 4}], "cambios_de_estado": 2, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}, "estado_actual": {"pedidos_atrasados": 2, "pedidos_por_estado": {"pendiente": 3}, "trabajos_por_estado": {"pendiente": 4, "en progreso": 2}}}, "semana_anterior": {"pedidos": {"creados": 0, "top_prendas": [], "monto_estimado": 0, "abonos_recibidos": 0, "prendas_encargadas": 0}, "clientes": {"con_pedidos": 0, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Matias", "terminados": 0, "pendientes_actuales": 4}], "cambios_de_estado": 0, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}}}	{"resumen": "Esta semana se registró un incremento significativo en la actividad: 3 pedidos nuevos, 65000 CLP estimados y 5000 CLP abonos recibidos, comparado con cero la semana anterior. Sin embargo, existen 2 pedidos atrasados y 4 trabajos pendientes, lo que genera riesgo de retrasos y acumulación de trabajo.", "riesgos": ["Retrasos en la entrega de pedidos que pueden afectar la reputación.", "Acumulación de trabajo pendiente que puede provocar sobrecarga de personal.", "Flujo de caja limitado por la falta de ingresos de servicios."], "hallazgos": [{"tipo": "positivo", "titulo": "Aumento de pedidos", "detalle": "Se crearon 3 pedidos, 65000 CLP estimados y 5000 CLP abonos, frente a cero la semana anterior."}, {"tipo": "neutral", "titulo": "Sin servicios nuevos", "detalle": "No se registraron servicios creados ni ingresos por ellos, igual que la semana anterior."}, {"tipo": "alerta", "titulo": "Pedidos atrasados", "detalle": "2 pedidos están atrasados, lo que indica retraso en la entrega."}, {"tipo": "alerta", "titulo": "Trabajos pendientes", "detalle": "4 trabajos pendientes y 2 en progreso, mayor carga que la semana anterior."}], "recomendaciones": ["Asignar a Jean y Matías los 4 trabajos pendientes según prioridad de cliente y tipo de prenda.", "Contactar a los clientes con pedidos atrasados para confirmar fechas de entrega y evitar incumplimientos.", "Revisar el flujo de abonos: enviar recordatorios a los clientes con pagos pendientes.", "Monitorear el número de cambios de estado; si sigue creciendo, considerar la contratación de un asistente de taller."]}	Groq · openai/gpt-oss-20b	ok	\N	7b37fc5f-78f3-47bb-81d3-b6d230ba5184	2026-11-23 22:41:38.694112+00
+19	2026-11-16 22:49:00.976+00	2026-11-23 22:49:00.976+00	{"periodo": {"desde": "2026-11-16T22:49:00.976Z", "hasta": "2026-11-23T22:49:00.976Z"}, "semana_actual": {"pedidos": {"creados": 4, "top_prendas": [{"cantidad": 2, "tipo_prenda": "gorra"}, {"cantidad": 2, "tipo_prenda": "mochila"}, {"cantidad": 1, "tipo_prenda": "Polera"}], "monto_estimado": 90000, "abonos_recibidos": 5000, "prendas_encargadas": 5}, "clientes": {"con_pedidos": 3, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Carolina", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Matias", "terminados": 0, "pendientes_actuales": 4}], "cambios_de_estado": 2, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}, "estado_actual": {"pedidos_atrasados": 2, "pedidos_por_estado": {"pendiente": 3, "en progreso": 1}, "trabajos_por_estado": {"pendiente": 6, "en progreso": 2}}}, "semana_anterior": {"pedidos": {"creados": 0, "top_prendas": [], "monto_estimado": 0, "abonos_recibidos": 0, "prendas_encargadas": 0}, "clientes": {"con_pedidos": 0, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Carolina", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Matias", "terminados": 0, "pendientes_actuales": 4}], "cambios_de_estado": 0, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}}}	{"resumen": "En la semana actual se registraron 4 nuevos pedidos y 3 clientes con pedidos, lo que representa un incremento respecto a la semana anterior donde no hubo actividad. El taller mantiene la misma carga de pendientes por trabajadora, pero se observan 2 pedidos atrasados y 6 trabajos pendientes, sin haber terminado ningún trabajo. No se crearon servicios y no hay clientes recurrentes.", "riesgos": ["Acumulación de trabajos pendientes puede generar retrasos y pérdida de clientes.", "La ausencia de servicios y clientes recurrentes limita la diversificación de ingresos.", "Los pedidos atrasados pueden afectar la reputación del taller si no se resuelven a tiempo."], "hallazgos": [{"tipo": "positivo", "titulo": "Aumento de pedidos", "detalle": "Se crearon 4 pedidos, 90,000 CLP estimados, 5 prendas encargadas."}, {"tipo": "neutral", "titulo": "Sin producción terminada", "detalle": "Todas las trabajadoras reportan 0 terminados, manteniendo la misma carga de pendientes."}, {"tipo": "alerta", "titulo": "Pedidos atrasados", "detalle": "2 pedidos están atrasados, lo que indica retraso en la entrega."}, {"tipo": "alerta", "titulo": "Sin servicios ni clientes recurrentes", "detalle": "No se registraron servicios ni clientes recurrentes, lo que limita ingresos y fidelización."}], "recomendaciones": ["Asignar a cada trabajadora un número equilibrado de pedidos para reducir los 6 trabajos pendientes.", "Dar seguimiento inmediato a los 2 pedidos atrasados y comunicar a los clientes el nuevo plazo.", "Revisar el proceso de cobro para los 5,000 CLP abonos recibidos y solicitar pagos pendientes.", "Promocionar servicios de costura a los clientes actuales para generar ingresos adicionales.", "Implementar un programa de fidelización para convertir clientes nuevos en recurrentes."]}	Groq · openai/gpt-oss-20b	ok	\N	8394e6ea-f3b3-4089-bba5-4b5a655426a7	2026-11-23 22:49:03.485454+00
+20	2026-11-17 00:15:08.257+00	2026-11-24 00:15:08.257+00	{"periodo": {"desde": "2026-11-17T00:15:08.257Z", "hasta": "2026-11-24T00:15:08.257Z"}, "semana_actual": {"pedidos": {"creados": 4, "top_prendas": [{"cantidad": 2, "tipo_prenda": "gorra"}, {"cantidad": 2, "tipo_prenda": "mochila"}, {"cantidad": 1, "tipo_prenda": "Polera"}], "monto_estimado": 90000, "abonos_recibidos": 5000, "prendas_encargadas": 5}, "clientes": {"con_pedidos": 3, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Carolina", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Matias", "terminados": 0, "pendientes_actuales": 4}], "cambios_de_estado": 2, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}, "estado_actual": {"pedidos_atrasados": 2, "pedidos_por_estado": {"pendiente": 3, "en progreso": 1}, "trabajos_por_estado": {"pendiente": 6, "en progreso": 2}}}, "semana_anterior": {"pedidos": {"creados": 0, "top_prendas": [], "monto_estimado": 0, "abonos_recibidos": 0, "prendas_encargadas": 0}, "clientes": {"con_pedidos": 0, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Carolina", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Matias", "terminados": 0, "pendientes_actuales": 4}], "cambios_de_estado": 0, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}}}	{"resumen": "La semana actual muestra un impulso significativo con 4 pedidos nuevos, 3 clientes activos y un estimado de ventas de 90.000 CLP, frente a cero en la semana previa. Sin embargo, el taller enfrenta un alto volumen de trabajos pendientes (6) y 2 pedidos atrasados, con cero trabajos terminados y sin servicios creados.", "riesgos": ["Acumulación de trabajos pendientes puede afectar la reputación y la capacidad de atender nuevos pedidos.", "Retrasos en el cobro de abonos podrían impactar el flujo de caja.", "Falta de servicios nuevos limita la diversificación de ingresos y la captación de nuevos clientes."], "hallazgos": [{"tipo": "positivo", "titulo": "Aumento de pedidos", "detalle": "Creación de 4 pedidos nuevos, 3 clientes con pedidos, comparado con cero la semana anterior."}, {"tipo": "positivo", "titulo": "Incremento de ingresos estimados", "detalle": "Monto estimado de 90.000 CLP frente a 0, con abonos recibidos de 5.000 CLP."}, {"tipo": "neutral", "titulo": "Sin servicios nuevos", "detalle": "No se crearon servicios ni se registró ingreso por servicios en la semana actual."}, {"tipo": "alerta", "titulo": "Producción sin avances", "detalle": "Todas las jefas de taller reportan 0 terminados y 6 trabajos pendientes en total, con 2 cambios de estado."}, {"tipo": "alerta", "titulo": "Pedidos atrasados", "detalle": "2 pedidos están atrasados, lo que indica posibles retrasos en la entrega o cobro."}], "recomendaciones": ["Asignar prioridad a los 6 trabajos pendientes, especialmente los 2 atrasados, para evitar acumulación.", "Revisar y cobrar los saldos pendientes de los 90.000 CLP estimados, enfocándose en clientes con pedidos activos.", "Implementar un seguimiento semanal de cada pedido para asegurar cumplimiento de plazos.", "Explorar la creación de servicios de costura adicionales para diversificar ingresos.", "Fomentar la fidelización mediante ofertas a clientes recurrentes, ya que actualmente no hay ninguno.", "Asignar tareas específicas a cada jefa de taller para equilibrar la carga y acelerar la finalización de trabajos."]}	Groq · openai/gpt-oss-20b	ok	\N	8394e6ea-f3b3-4089-bba5-4b5a655426a7	2026-11-24 00:15:11.079974+00
+21	2026-11-18 01:11:11.056+00	2026-11-25 01:11:11.056+00	{"periodo": {"desde": "2026-11-18T01:11:11.056Z", "hasta": "2026-11-25T01:11:11.056Z"}, "semana_actual": {"pedidos": {"creados": 4, "top_prendas": [{"cantidad": 2, "tipo_prenda": "gorra"}, {"cantidad": 2, "tipo_prenda": "mochila"}, {"cantidad": 1, "tipo_prenda": "Polera"}], "monto_estimado": 90000, "abonos_recibidos": 5000, "prendas_encargadas": 5}, "clientes": {"con_pedidos": 3, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Carolina", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Matias", "terminados": 0, "pendientes_actuales": 4}], "cambios_de_estado": 2, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}, "estado_actual": {"pedidos_atrasados": 2, "pedidos_por_estado": {"pendiente": 3, "en progreso": 1}, "trabajos_por_estado": {"pendiente": 6, "en progreso": 2}}}, "semana_anterior": {"pedidos": {"creados": 0, "top_prendas": [], "monto_estimado": 0, "abonos_recibidos": 0, "prendas_encargadas": 0}, "clientes": {"con_pedidos": 0, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Carolina", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Matias", "terminados": 0, "pendientes_actuales": 4}], "cambios_de_estado": 0, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}}}	{"resumen": "Esta semana se registró un incremento significativo en la actividad con 4 pedidos nuevos y un monto estimado de 90.000 CLP, mientras que la semana anterior no hubo pedidos ni servicios. Se observan 2 pedidos atrasados y 6 trabajos pendientes, sin trabajos terminados. La producción no avanzó en términos de terminados.", "riesgos": ["Acumulación de pendientes que puede retrasar entregas.", "Falta de ingresos por servicios que limita la rentabilidad.", "Posible pérdida de clientes por retrasos en pedidos atrasados."], "hallazgos": [{"tipo": "positivo", "titulo": "Aumento de pedidos", "detalle": "Se crearon 4 pedidos, 5 prendas encargadas y 3 clientes con pedidos, frente a cero la semana anterior."}, {"tipo": "positivo", "titulo": "Ingresos estimados", "detalle": "Monto estimado de 90.000 CLP y abonos recibidos de 5.000 CLP."}, {"tipo": "neutral", "titulo": "Sin servicios nuevos", "detalle": "No se crearon servicios ni se registró monto estimado ni abonos."}, {"tipo": "alerta", "titulo": "Pendientes sin terminar", "detalle": "Todas las trabajadoras tienen 0 terminados y pendientes de 2, 2 y 4 respectivamente."}, {"tipo": "alerta", "titulo": "Pedidos atrasados", "detalle": "Existen 2 pedidos atrasados que requieren atención inmediata."}], "recomendaciones": ["Asignar 1 tarea a cada trabajadora para reducir los pendientes a menos de 4.", "Realizar seguimiento inmediato a los 2 pedidos atrasados y comunicar estado al cliente.", "Cobrar los abonos pendientes de los 4 pedidos nuevos.", "Planificar la creación de al menos 1 servicio esta semana para diversificar ingresos.", "Revisar el flujo de producción y establecer prioridades de trabajo."]}	Groq · openai/gpt-oss-20b	ok	\N	8394e6ea-f3b3-4089-bba5-4b5a655426a7	2026-11-25 01:11:13.814517+00
+22	2026-11-18 23:09:29.499+00	2026-11-25 23:09:29.499+00	{"periodo": {"desde": "2026-11-18T23:09:29.499Z", "hasta": "2026-11-25T23:09:29.499Z"}, "semana_actual": {"pedidos": {"creados": 2, "top_prendas": [{"cantidad": 1, "tipo_prenda": "mochila"}, {"cantidad": 1, "tipo_prenda": "Buzo Escolar"}], "monto_estimado": 25250, "abonos_recibidos": 38000, "prendas_encargadas": 2}, "clientes": {"con_pedidos": 2, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "Carolina", "terminados": 2, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}], "cambios_de_estado": 2, "trabajos_terminados": {"corte": 1, "armado": 1}, "horas_promedio_por_trabajo": {"corte": 0, "armado": 0}}, "estado_actual": {"pedidos_atrasados": 0, "pedidos_por_estado": {"listo": 1, "pendiente": 1, "en progreso": 1}, "trabajos_por_estado": {"pendiente": 4, "terminado": 2}}}, "semana_anterior": {"pedidos": {"creados": 1, "top_prendas": [{"cantidad": 2, "tipo_prenda": "gorra"}], "monto_estimado": 20000, "abonos_recibidos": 5000, "prendas_encargadas": 2}, "clientes": {"con_pedidos": 1, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "Carolina", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}], "cambios_de_estado": 0, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}}}	{"resumen": "En la semana actual se registró un aumento del 100 % en pedidos creados y de 60 % en abonos recibidos, con 2 prendas terminadas frente a ninguna la semana anterior. Sin embargo, el número de trabajos pendientes se incrementó a 4 y los abonos superan el monto estimado, lo que requiere seguimiento.", "riesgos": ["Aumento de trabajo pendiente sin control puede generar retrasos.", "Abonos mayores al estimado pueden indicar error contable o sobreventa.", "Falta de clientes recurrentes limita ingresos estables."], "hallazgos": [{"tipo": "positivo", "titulo": "Crecimiento de pedidos", "detalle": "Pedidos creados pasaron de 1 a 2, con 2 clientes nuevos y sin recurrencia."}, {"tipo": "alerta", "titulo": "Incremento de ingresos", "detalle": "Abonos recibidos subieron de 5 000 a 38 000 CLP, superando el estimado de 25 250 CLP."}, {"tipo": "positivo", "titulo": "Producción terminada", "detalle": "Se terminaron 2 prendas (corte y armado) frente a 0 la semana anterior."}, {"tipo": "alerta", "titulo": "Pendientes acumulados", "detalle": "Trabajos pendientes aumentaron a 4, sin datos de horas promedio."}, {"tipo": "neutral", "titulo": "Sin servicios ni recurrentes", "detalle": "No se crearon servicios y no hay clientes recurrentes."}], "recomendaciones": ["Asignar a Carolina y a jean la tarea de cerrar los 4 trabajos pendientes antes de fin de semana.", "Revisar el detalle de los abonos que superan el monto estimado y confirmar si corresponden a pagos extras o a error de registro.", "Contactar a los 2 clientes con pedidos para confirmar fechas de entrega y evitar retrasos.", "Implementar un registro de horas promedio por trabajo para medir eficiencia.", "Diseñar una campaña de fidelización para convertir clientes nuevos en recurrentes."]}	Groq · openai/gpt-oss-20b	ok	\N	5d0b78e1-faa1-4d29-a2f7-892a6bd61351	2026-11-25 23:09:31.978835+00
+23	2026-11-24 10:35:05.054+00	2026-12-01 10:35:05.054+00	{"periodo": {"desde": "2026-11-24T10:35:05.054Z", "hasta": "2026-12-01T10:35:05.054Z"}, "semana_actual": {"pedidos": {"creados": 2, "top_prendas": [{"cantidad": 1, "tipo_prenda": "Gorro"}, {"cantidad": 1, "tipo_prenda": "Buzo Escolar"}], "monto_estimado": 15250, "abonos_recibidos": 38000, "prendas_encargadas": 2}, "clientes": {"con_pedidos": 2, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "Carolina", "terminados": 2, "pendientes_actuales": 4}, {"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}], "cambios_de_estado": 6, "trabajos_terminados": {"corte": 1, "armado": 1}, "horas_promedio_por_trabajo": {"corte": 0, "armado": 0}}, "estado_actual": {"pedidos_atrasados": 2, "pedidos_por_estado": {"listo": 1, "pendiente": 1, "en progreso": 2}, "trabajos_por_estado": {"pendiente": 2, "terminado": 2, "en progreso": 4}}}, "semana_anterior": {"pedidos": {"creados": 2, "top_prendas": [{"cantidad": 2, "tipo_prenda": "gorra"}, {"cantidad": 1, "tipo_prenda": "mochila"}], "monto_estimado": 45000, "abonos_recibidos": 5000, "prendas_encargadas": 3}, "clientes": {"con_pedidos": 2, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Carolina", "terminados": 0, "pendientes_actuales": 4}], "cambios_de_estado": 0, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}}}	{"resumen": "La semana actual muestra un aumento en la producción de Carolina y en los abonos recibidos, pero también una caída en la estimación de ingresos y un incremento de pedidos atrasados. Se requiere atención a la gestión de pendientes y a la optimización de la producción.", "riesgos": ["Posible deterioro del flujo de caja por la caída en ingresos estimados.", "Acumulación de trabajos pendientes que puede retrasar futuros pedidos.", "Dependencia de la producción de Carolina, riesgo de sobrecarga si se le asignan más tareas."], "hallazgos": [{"tipo": "positivo", "titulo": "Producción de Carolina aumentó", "detalle": "Carolina terminó 2 trabajos, frente a 0 la semana anterior, y mantiene 4 pendientes."}, {"tipo": "positivo", "titulo": "Abonos recibidos crecieron", "detalle": "Los abonos pasaron de 5.000 CLP a 38.000 CLP, un incremento de 33.000 CLP."}, {"tipo": "alerta", "titulo": "Estimación de ingresos cayó", "detalle": "El monto estimado de pedidos descendió de 45.000 CLP a 15.250 CLP, una reducción de 29.750 CLP."}, {"tipo": "alerta", "titulo": "Pedidos atrasados", "detalle": "Se registran 2 pedidos atrasados en la semana actual."}, {"tipo": "alerta", "titulo": "Prendas encargadas disminuyeron", "detalle": "El número de prendas encargadas pasó de 3 a 2."}], "recomendaciones": ["Asignar los 4 trabajos pendientes de Carolina a Jean o a otra trabajadora disponible para evitar acumulación.", "Dar seguimiento inmediato a los 2 pedidos atrasados, verificando estado de pago y entregas.", "Revisar la causa de la caída en la estimación de ingresos y ajustar precios o promociones.", "Mantener la tendencia de abonos recibidos, asegurando cobros puntuales de los clientes.", "Implementar un sistema de seguimiento de cambios de estado para identificar cuellos de botella."]}	Groq · openai/gpt-oss-20b	ok	\N	7b37fc5f-78f3-47bb-81d3-b6d230ba5184	2026-12-01 10:35:07.928249+00
+24	2026-11-24 14:04:13.331+00	2026-12-01 14:04:13.331+00	{"periodo": {"desde": "2026-11-24T14:04:13.331Z", "hasta": "2026-12-01T14:04:13.331Z"}, "semana_actual": {"pedidos": {"creados": 2, "top_prendas": [{"cantidad": 1, "tipo_prenda": "Gorro"}, {"cantidad": 1, "tipo_prenda": "Buzo Escolar"}], "monto_estimado": 15250, "abonos_recibidos": 38000, "prendas_encargadas": 2}, "clientes": {"con_pedidos": 2, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "Carolina", "terminados": 2, "pendientes_actuales": 4}, {"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}], "cambios_de_estado": 6, "trabajos_terminados": {"corte": 1, "armado": 1}, "horas_promedio_por_trabajo": {"corte": 0, "armado": 0}}, "estado_actual": {"pedidos_atrasados": 2, "pedidos_por_estado": {"listo": 1, "pendiente": 1, "en progreso": 2}, "trabajos_por_estado": {"pendiente": 2, "terminado": 2, "en progreso": 4}}}, "semana_anterior": {"pedidos": {"creados": 2, "top_prendas": [{"cantidad": 2, "tipo_prenda": "gorra"}, {"cantidad": 1, "tipo_prenda": "mochila"}], "monto_estimado": 45000, "abonos_recibidos": 5000, "prendas_encargadas": 3}, "clientes": {"con_pedidos": 2, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Carolina", "terminados": 0, "pendientes_actuales": 4}], "cambios_de_estado": 0, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}}}	{"resumen": "La semana actual muestra una caída del 66% en el monto estimado de pedidos, pero un incremento del 330% en abonos recibidos. La producción de Carolina mejoró al terminar 2 trabajos, mientras Jean sigue sin terminar ninguno. Persisten 2 pedidos atrasados y no se registraron horas promedio.", "riesgos": ["Alcanzar 66% de caída en monto estimado puede afectar ingresos.", "Pendientes sin terminar por Jean pueden acumularse y generar retrasos.", "Ausencia de registro de horas dificulta evaluación de productividad.", "Pedidos atrasados pueden generar pérdidas si no se cobran."], "hallazgos": [{"tipo": "alerta", "titulo": "Pedidos estimados reducidos", "detalle": "El monto estimado de pedidos cayó de 45.000 CLP a 15.250 CLP, una reducción del 66%."}, {"tipo": "positivo", "titulo": "Abonos recibidos aumentados", "detalle": "Los abonos recibidos aumentaron de 5.000 CLP a 38.000 CLP, incremento del 330%."}, {"tipo": "positivo", "titulo": "Producción de Carolina mejorada", "detalle": "Carolina terminó 2 trabajos en la semana actual frente a 0 la anterior."}, {"tipo": "neutral", "titulo": "Pendientes de Jean sin cambios", "detalle": "Jean mantiene 2 pendientes sin haber terminado ninguno."}, {"tipo": "alerta", "titulo": "Pedidos atrasados persistentes", "detalle": "Aún hay 2 pedidos atrasados."}, {"tipo": "neutral", "titulo": "Cambios de estado aumentados", "detalle": "Se registraron 6 cambios de estado frente a 0."}, {"tipo": "neutral", "titulo": "Top prendas cambiadas", "detalle": "Gorro y Buzo Escolar reemplazaron a gorra y mochila."}, {"tipo": "neutral", "titulo": "Servicios nulos", "detalle": "No se crearon servicios en ninguna semana."}, {"tipo": "alerta", "titulo": "Horas promedio por trabajo no registradas", "detalle": "No se reportaron horas promedio."}], "recomendaciones": ["Asignar a Jean al menos 1 corte y 1 armado para equilibrar carga.", "Revisar los 2 pedidos atrasados y contactar a los clientes para acelerar pagos.", "Solicitar a Carolina que registre horas de trabajo para medir eficiencia.", "Analizar la caída en monto estimado y ajustar precios o promociones.", "Mantener seguimiento de abonos para asegurar cobro oportuno.", "Verificar si la falta de servicios es oportunidad de diversificar."]}	Groq · openai/gpt-oss-20b	ok	\N	7b37fc5f-78f3-47bb-81d3-b6d230ba5184	2026-12-01 14:04:16.407807+00
+25	2026-11-24 14:04:30.662+00	2026-12-01 14:04:30.662+00	{"periodo": {"desde": "2026-11-24T14:04:30.662Z", "hasta": "2026-12-01T14:04:30.662Z"}, "semana_actual": {"pedidos": {"creados": 2, "top_prendas": [{"cantidad": 1, "tipo_prenda": "Gorro"}, {"cantidad": 1, "tipo_prenda": "Buzo Escolar"}], "monto_estimado": 15250, "abonos_recibidos": 38000, "prendas_encargadas": 2}, "clientes": {"con_pedidos": 2, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "Carolina", "terminados": 2, "pendientes_actuales": 4}, {"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}], "cambios_de_estado": 6, "trabajos_terminados": {"corte": 1, "armado": 1}, "horas_promedio_por_trabajo": {"corte": 0, "armado": 0}}, "estado_actual": {"pedidos_atrasados": 2, "pedidos_por_estado": {"listo": 1, "pendiente": 1, "en progreso": 2}, "trabajos_por_estado": {"pendiente": 2, "terminado": 2, "en progreso": 4}}}, "semana_anterior": {"pedidos": {"creados": 2, "top_prendas": [{"cantidad": 2, "tipo_prenda": "gorra"}, {"cantidad": 1, "tipo_prenda": "mochila"}], "monto_estimado": 45000, "abonos_recibidos": 5000, "prendas_encargadas": 3}, "clientes": {"con_pedidos": 2, "recurrentes": 0}, "servicios": {"creados": 0, "top_servicios": [], "monto_estimado": 0, "abonos_recibidos": 0}, "produccion": {"por_trabajadora": [{"rol": "Jefa de taller", "nombre": "jean", "terminados": 0, "pendientes_actuales": 2}, {"rol": "Jefa de taller", "nombre": "Carolina", "terminados": 0, "pendientes_actuales": 4}], "cambios_de_estado": 0, "trabajos_terminados": {}, "horas_promedio_por_trabajo": {}}}}	{"resumen": "La semana actual muestra un aumento significativo en los abonos recibidos y en la producción terminada, pero el monto estimado de pedidos se redujo a la mitad y persisten 2 pedidos atrasados. La jefa de taller Carolina ha mejorado su rendimiento con 2 piezas terminadas, mientras que Jean mantiene su carga de pendientes. Se observan cambios de estado y trabajos terminados, pero la carga pendiente sigue alta.", "riesgos": ["Aumento de pedidos atrasados y pendientes puede generar retrasos en entregas.", "Caída del monto estimado puede afectar la rentabilidad del taller.", "Dependencia de la jefa de taller Carolina para la producción terminada; riesgo de sobrecarga si no se redistribuye trabajo."], "hallazgos": [{"tipo": "positivo", "titulo": "Aumento de abonos", "detalle": "Abonos recibidos subieron de 5.000 CLP a 38.000 CLP, un incremento de 33.000 CLP."}, {"tipo": "alerta", "titulo": "Reducción de monto estimado", "detalle": "El monto estimado de pedidos cayó de 45.000 CLP a 15.250 CLP, una disminución de 29.750 CLP."}, {"tipo": "positivo", "titulo": "Incremento de producción terminada", "detalle": "Se terminaron 1 corte y 1 armado, frente a cero en la semana anterior."}, {"tipo": "alerta", "titulo": "Pendientes elevados", "detalle": "Carolina tiene 4 pendientes y Jean 2, con 6 cambios de estado en la semana."}, {"tipo": "alerta", "titulo": "Pedidos atrasados", "detalle": "Se registran 2 pedidos atrasados, sin datos de la semana anterior."}], "recomendaciones": ["Asignar 2 piezas pendientes de Carolina a Jean para equilibrar la carga y acelerar la finalización.", "Contactar a los clientes con pedidos atrasados para solicitar pagos y confirmar fechas de entrega.", "Revisar la estrategia de precios o agregar servicios de valor añadido para compensar la caída del monto estimado.", "Monitorear el flujo de trabajo semanalmente para evitar acumulación de pendientes.", "Promocionar la nueva prenda Buzo Escolar en la próxima campaña de ventas."]}	Groq · openai/gpt-oss-20b	ok	\N	7b37fc5f-78f3-47bb-81d3-b6d230ba5184	2026-12-01 14:04:33.267143+00
 \.
 
 
@@ -6572,8 +6756,14 @@ COPY public.servicio (id_servicio, id_cli, fec_ini, fec_ter, estado_servicio, ab
 --
 
 COPY public.trabajo (id_trabajo, id_usu, id_detalle, tipo_trabajo, estado, fecha_asignacion, fecha_termino) FROM stdin;
-31	13	17	corte	pendiente	2026-11-18 13:08:18.1816+00	\N
-32	13	17	armado	pendiente	2026-11-18 13:08:18.403375+00	\N
+39	12	21	corte	en progreso	2026-11-23 22:48:45.054737+00	\N
+40	12	21	armado	en progreso	2026-11-23 22:48:45.63762+00	\N
+33	4	18	corte	en progreso	2026-11-18 18:39:34.243716+00	\N
+34	4	18	armado	en progreso	2026-11-18 18:39:34.45747+00	\N
+45	12	23	corte	pendiente	2026-11-27 16:02:46.397963+00	\N
+46	12	23	armado	pendiente	2026-11-27 16:02:46.615207+00	\N
+41	12	22	corte	terminado	2026-11-25 23:03:32.602552+00	2026-11-25 23:04:14.164+00
+42	12	22	armado	terminado	2026-11-25 23:03:32.816561+00	2026-11-25 23:04:21.127+00
 \.
 
 
@@ -6582,6 +6772,12 @@ COPY public.trabajo (id_trabajo, id_usu, id_detalle, tipo_trabajo, estado, fecha
 --
 
 COPY public.trabajo_historial (id_historial, id_trabajo, id_usu, estado_anterior, estado_nuevo, fecha_cambio) FROM stdin;
+7	41	12	pendiente	terminado	2026-11-25 23:04:15.116482+00
+8	42	12	pendiente	terminado	2026-11-25 23:04:22.030273+00
+11	39	4	pendiente	en progreso	2026-11-27 15:57:23.380902+00
+12	40	4	pendiente	en progreso	2026-11-27 15:57:23.965565+00
+13	33	4	pendiente	en progreso	2026-11-27 15:57:28.004228+00
+14	34	4	pendiente	en progreso	2026-11-27 15:57:29.233954+00
 \.
 
 
@@ -6591,9 +6787,7 @@ COPY public.trabajo_historial (id_historial, id_trabajo, id_usu, estado_anterior
 
 COPY public.usuario (id_usu, nom_usuario, ape_usuario, rol_usu, auth_user_id, created_at, correo, password_establecida) FROM stdin;
 4	jean	paul	Jefa de taller	7b37fc5f-78f3-47bb-81d3-b6d230ba5184	2026-09-09 18:56:18.735128+00	yeanleyton6@gmail.com	t
-11	Smolenks	Aravena	Jefa de taller	ad266a98-359d-402b-8a93-639a1aaef47f	2026-11-17 23:16:10.049172+00	sm.aravena@duocuc.cl	f
-12	Carolina	Palma	Jefa de taller	\N	2026-11-18 00:47:33.524802+00	milyunaideasentela@gmail.com	f
-13	Matias	Gonzalez	Jefa de taller	8394e6ea-f3b3-4089-bba5-4b5a655426a7	2026-11-18 13:03:28.286984+00	gonzalezpizarrom98@gmail.com	f
+12	Carolina	Palma	Jefa de taller	5d0b78e1-faa1-4d29-a2f7-892a6bd61351	2026-11-18 00:47:33.524802+00	milyunaideasentela@gmail.com	t
 \.
 
 
@@ -6699,6 +6893,7 @@ COPY realtime.schema_migrations (version, inserted_at) FROM stdin;
 20261029120000	2026-11-14 15:27:38
 20261103130000	2026-11-14 15:27:39
 20261111120000	2026-11-17 22:12:20
+20261107120000	2026-12-01 14:37:28
 \.
 
 
@@ -6836,6 +7031,7 @@ COPY storage.migrations (id, name, hash, executed_at) FROM stdin;
 78	noncurrent-lifecycle-archived-due-index	c82ba0e577ec5c3496b1077ff385ce4645497698	2026-11-08 13:34:11.586448
 79	lifecycle-writer-coordination	3b38458424d2099e6b2e3cb4233590060f527fe1	2026-11-08 13:34:11.587885
 80	revoke-extra-lifecycle-postgres-grants	18cfbf5c5b356469e1e95f3aa1b59ba111d82a06	2026-11-14 15:27:43.167021
+81	s3-multipart-uploads-parts-index	ffc7c8ec576435de8231e5d2f5b3f76679fde502	2026-11-27 15:11:42.123552
 \.
 
 
@@ -6887,7 +7083,7 @@ dd4aaf92-df5a-49a2-bbe2-c213d40cd0f8	aviso_entrega_cron_secret		834DhlD7PYkIljqJ
 -- Name: refresh_tokens_id_seq; Type: SEQUENCE SET; Schema: auth; Owner: -
 --
 
-SELECT pg_catalog.setval('auth.refresh_tokens_id_seq', 135, true);
+SELECT pg_catalog.setval('auth.refresh_tokens_id_seq', 170, true);
 
 
 --
@@ -6901,28 +7097,28 @@ SELECT pg_catalog.setval('cron.jobid_seq', 5, true);
 -- Name: runid_seq; Type: SEQUENCE SET; Schema: cron; Owner: -
 --
 
-SELECT pg_catalog.setval('cron.runid_seq', 26, true);
+SELECT pg_catalog.setval('cron.runid_seq', 52, true);
 
 
 --
 -- Name: categoria_prenda_id_categoria_seq; Type: SEQUENCE SET; Schema: public; Owner: -
 --
 
-SELECT pg_catalog.setval('public.categoria_prenda_id_categoria_seq', 14, true);
+SELECT pg_catalog.setval('public.categoria_prenda_id_categoria_seq', 15, true);
 
 
 --
 -- Name: cliente_id_cli_seq; Type: SEQUENCE SET; Schema: public; Owner: -
 --
 
-SELECT pg_catalog.setval('public.cliente_id_cli_seq', 9, true);
+SELECT pg_catalog.setval('public.cliente_id_cli_seq', 12, true);
 
 
 --
 -- Name: detalle_pedido_id_detalle_seq; Type: SEQUENCE SET; Schema: public; Owner: -
 --
 
-SELECT pg_catalog.setval('public.detalle_pedido_id_detalle_seq', 17, true);
+SELECT pg_catalog.setval('public.detalle_pedido_id_detalle_seq', 23, true);
 
 
 --
@@ -6936,21 +7132,21 @@ SELECT pg_catalog.setval('public.detalle_servicio_id_detalle_seq', 2, true);
 -- Name: pedido_id_pedido_seq; Type: SEQUENCE SET; Schema: public; Owner: -
 --
 
-SELECT pg_catalog.setval('public.pedido_id_pedido_seq', 14, true);
+SELECT pg_catalog.setval('public.pedido_id_pedido_seq', 20, true);
 
 
 --
 -- Name: precio_prenda_id_precio_seq; Type: SEQUENCE SET; Schema: public; Owner: -
 --
 
-SELECT pg_catalog.setval('public.precio_prenda_id_precio_seq', 25, true);
+SELECT pg_catalog.setval('public.precio_prenda_id_precio_seq', 27, true);
 
 
 --
 -- Name: reporte_semanal_id_reporte_seq; Type: SEQUENCE SET; Schema: public; Owner: -
 --
 
-SELECT pg_catalog.setval('public.reporte_semanal_id_reporte_seq', 10, true);
+SELECT pg_catalog.setval('public.reporte_semanal_id_reporte_seq', 25, true);
 
 
 --
@@ -6964,14 +7160,14 @@ SELECT pg_catalog.setval('public.servicio_id_servicio_seq', 2, true);
 -- Name: trabajo_historial_id_historial_seq; Type: SEQUENCE SET; Schema: public; Owner: -
 --
 
-SELECT pg_catalog.setval('public.trabajo_historial_id_historial_seq', 4, true);
+SELECT pg_catalog.setval('public.trabajo_historial_id_historial_seq', 14, true);
 
 
 --
 -- Name: trabajo_id_trabajo_seq; Type: SEQUENCE SET; Schema: public; Owner: -
 --
 
-SELECT pg_catalog.setval('public.trabajo_id_trabajo_seq', 32, true);
+SELECT pg_catalog.setval('public.trabajo_id_trabajo_seq', 46, true);
 
 
 --
@@ -8179,6 +8375,13 @@ CREATE INDEX idx_multipart_uploads_list ON storage.s3_multipart_uploads USING bt
 
 
 --
+-- Name: idx_multipart_uploads_parts_upload_part; Type: INDEX; Schema: storage; Owner: -
+--
+
+CREATE INDEX idx_multipart_uploads_parts_upload_part ON storage.s3_multipart_uploads_parts USING btree (upload_id, part_number);
+
+
+--
 -- Name: idx_objects_bucket_id_name; Type: INDEX; Schema: storage; Owner: -
 --
 
@@ -9313,5 +9516,5 @@ CREATE EVENT TRIGGER pgrst_drop_watch ON sql_drop
 -- PostgreSQL database dump complete
 --
 
-\unrestrict 7rMV5Rtz2mi5LeUhBwq9j7xccWUrTsWoGMi70bx17UkuGIyhI6hc3mi3YH64Gmt
+\unrestrict 0K2Tjz4dK4tSwLLbTccoFgiXq4gnsswbIp8NcwtMVfYugFR35m8hz1y2NLqMlKu
 
