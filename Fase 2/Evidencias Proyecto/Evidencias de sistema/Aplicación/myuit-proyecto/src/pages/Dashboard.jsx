@@ -3,8 +3,7 @@ import { supabase } from '../lib/supabaseClient'
 import iconoTaller from '../assets/icono.png'
 
 // Dashboard de la Jefa de taller: KPIs del negocio calculados en el navegador
-// a partir de pedidos, servicios, clientes y trabajos. Los montos suman
-// el abono recibido y el saldo pendiente de sus detalles.
+// a partir de pedidos, clientes y trabajos.
 
 const MESES_GRAFICO = 6
 const TOP_CLIENTES = 5
@@ -39,13 +38,10 @@ function maximoLimpio(valor) {
 }
 
 async function cargarDatos() {
-  const [pedidos, servicios, clientes, trabajos] = await Promise.all([
+  const [pedidos, clientes, trabajos] = await Promise.all([
     supabase
       .from('pedido')
-      .select('id_pedido, fec_ter, estado_pedido, abono, created_at, id_cli, detalle_pedido ( precio, cant_prendas )'),
-    supabase
-      .from('servicio')
-      .select('id_servicio, fec_ter, estado_servicio, abono, created_at, id_cli, detalle_servicio ( precio )'),
+      .select('id_pedido, fec_ter, estado_pedido, abono, created_at, id_cli, detalle_pedido ( precio, cant_prendas, ficha_prenda ( ficha_extra ( coste ) ) )'),
     supabase.from('cliente').select('id_cli, nom_cli'),
     supabase
       .from('trabajo')
@@ -54,23 +50,20 @@ async function cargarDatos() {
       ),
   ])
 
-  const fallo = [pedidos, servicios, clientes, trabajos].find((r) => r.error)
+  const fallo = [pedidos, clientes, trabajos].find((r) => r.error)
   if (fallo) throw fallo.error
 
   return {
     pedidos: pedidos.data,
-    servicios: servicios.data,
     clientes: clientes.data,
     trabajos: trabajos.data,
   }
 }
 
-function calcularKpis({ pedidos, servicios, clientes, trabajos }) {
+function calcularKpis({ pedidos, clientes, trabajos }) {
   const nombres = new Map(clientes.map((c) => [c.id_cli, c.nom_cli]))
 
-  // Pedidos y servicios se tratan juntos como "órdenes" del taller
-  const ordenes = [
-    ...pedidos.map((p) => ({
+  const ordenes = pedidos.map((p) => ({
       clave: `P${p.id_pedido}`,
       tipo: 'Pedido',
       numero: p.id_pedido,
@@ -79,25 +72,14 @@ function calcularKpis({ pedidos, servicios, clientes, trabajos }) {
       fec_ter: p.fec_ter,
       created_at: p.created_at,
       abono: Number(p.abono || 0),
-      monto:
-        Number(p.abono || 0) +
-        (p.detalle_pedido ?? []).reduce(
-          (acc, d) => acc + Number(d.precio || 0) * Number(d.cant_prendas || 0),
+      monto: (p.detalle_pedido ?? []).reduce((acc, d) => {
+        const extra = (d.ficha_prenda ?? []).reduce(
+          (subtotal, ficha) => subtotal + (ficha.ficha_extra ?? []).reduce((sum, item) => sum + Number(item.coste || 0), 0),
           0,
-        ),
-    })),
-    ...servicios.map((s) => ({
-      clave: `S${s.id_servicio}`,
-      tipo: 'Servicio',
-      numero: s.id_servicio,
-      id_cli: s.id_cli,
-      estado: s.estado_servicio,
-      fec_ter: s.fec_ter,
-      created_at: s.created_at,
-      abono: Number(s.abono || 0),
-      monto: Number(s.abono || 0) + (s.detalle_servicio ?? []).reduce((acc, d) => acc + Number(d.precio || 0), 0),
-    })),
-  ]
+        )
+        return acc + Number(d.precio || 0) * Number(d.cant_prendas || 0) + extra
+      }, 0),
+    }))
 
   const hoy = hoyIso()
   const ventasTotales = ordenes.reduce((acc, o) => acc + o.monto, 0)
@@ -294,7 +276,7 @@ function GraficoVentasMes({ meses }) {
   return (
     <div className="dash-card dash-card-ancha">
       <h2>Ventas por mes</h2>
-      <p className="dash-card-sub">Monto de pedidos y servicios según su fecha de creación</p>
+      <p className="dash-card-sub">Monto de pedidos según su fecha de creación</p>
 
       <div className="dash-columnas" role="img" aria-label="Gráfico de ventas de los últimos meses; detalle en la tabla">
         <div className="dash-eje">
@@ -476,7 +458,7 @@ export default function Dashboard() {
               <span className="dash-tile-label">Ventas totales del taller</span>
               <strong className="dash-hero-valor">{clp.format(kpis.ventasTotales)}</strong>
               <span className="dash-tile-detalle">
-                {numero.format(kpis.totalOrdenes)} pedidos y servicios registrados
+                {numero.format(kpis.totalOrdenes)} pedidos registrados
               </span>
             </div>
             <div className="dash-hero-partes">
@@ -496,7 +478,7 @@ export default function Dashboard() {
             <StatTile
               label="Órdenes activas"
               valor={numero.format(kpis.activas)}
-              detalle="Pedidos y servicios que no están listos"
+              detalle="Pedidos que no están listos"
             />
             <StatTile
               label="Entregas atrasadas"
@@ -522,7 +504,7 @@ export default function Dashboard() {
 
             <Ranking
               titulo="Clientes con más pedidos"
-              sub="Pedidos y servicios encargados"
+              sub="Pedidos encargados"
               filas={kpis.topPorOrdenes}
               valor={(f) => f.ordenes}
               formato={(n) => numero.format(n)}
@@ -530,7 +512,7 @@ export default function Dashboard() {
             />
             <Ranking
               titulo="Clientes que más han gastado"
-              sub="Monto total de sus pedidos y servicios"
+              sub="Monto total de sus pedidos"
               filas={kpis.topPorGasto}
               valor={(f) => f.gasto}
               formato={(n) => clp.format(n)}
@@ -587,7 +569,7 @@ export default function Dashboard() {
 
             <div className="dash-card dash-card-ancha">
               <h2>Próximas entregas</h2>
-              <p className="dash-card-sub">Pedidos y servicios no terminados, por fecha de entrega</p>
+              <p className="dash-card-sub">Pedidos no terminados, por fecha de entrega</p>
               {kpis.proximasEntregas.length === 0 ? (
                 <p className="dash-vacio">No hay entregas pendientes.</p>
               ) : (

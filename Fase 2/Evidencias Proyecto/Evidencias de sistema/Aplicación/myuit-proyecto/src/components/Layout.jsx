@@ -8,7 +8,6 @@ import {
   ROLES_MODULO_PEDIDOS,
   ROLES_MODULO_MIS_TRABAJOS,
   ROLES_MODULO_PRECIOS,
-  ROLES_MODULO_SERVICIOS,
   ROLES_REPORTE_IA,
   ROLES_MODULO_DASHBOARD,
 } from '../lib/roles'
@@ -37,8 +36,6 @@ export default function Layout() {
   const puedeVerMisTrabajos = ROLES_MODULO_MIS_TRABAJOS.includes(role)
   const puedeVerPrecios =
     ROLES_MODULO_PRECIOS.length === 0 || ROLES_MODULO_PRECIOS.includes(role)
-  const puedeVerServicios =
-    ROLES_MODULO_SERVICIOS.length === 0 || ROLES_MODULO_SERVICIOS.includes(role)
   const puedeVerReporteIA = ROLES_REPORTE_IA.includes(role)
   const puedeVerDashboard = ROLES_MODULO_DASHBOARD.includes(role)
 
@@ -70,9 +67,27 @@ export default function Layout() {
               Dashboard
             </NavLink>
           )}
-          {puedeVerUsuarios && (
-            <NavLink to="/usuarios" className={({ isActive }) => (isActive ? 'active' : '')}>
-              Usuarios
+          {puedeVerPedidos && (
+            <NavLink to="/pedidos" className={({ isActive }) => (isActive ? 'active' : '')}>
+              Pedidos
+            </NavLink>
+          )}
+          {puedeVerMisTrabajos && (
+            <>
+              <NavLink
+                to={role === ROLES.JEFA_TALLER ? '/fichas' : '/mis-trabajos'}
+                className={({ isActive }) => (isActive ? 'active' : '')}
+              >
+                {role === ROLES.JEFA_TALLER ? 'Fichas' : 'Ficha de prenda'}
+              </NavLink>
+              <NavLink to="/trabajos-hechos" className={({ isActive }) => (isActive ? 'active' : '')}>
+                Historial
+              </NavLink>
+            </>
+          )}
+          {puedeVerPrecios && (
+            <NavLink to="/precios" className={({ isActive }) => (isActive ? 'active' : '')}>
+              Precios
             </NavLink>
           )}
           {puedeVerClientes && (
@@ -80,24 +95,9 @@ export default function Layout() {
               Clientes
             </NavLink>
           )}
-          {puedeVerPedidos && (
-            <NavLink to="/pedidos" className={({ isActive }) => (isActive ? 'active' : '')}>
-              Pedidos
-            </NavLink>
-          )}
-          {puedeVerServicios && (
-            <NavLink to="/servicios" className={({ isActive }) => (isActive ? 'active' : '')}>
-              Servicios
-            </NavLink>
-          )}
-          {puedeVerMisTrabajos && (
-            <NavLink to="/mis-trabajos" className={({ isActive }) => (isActive ? 'active' : '')}>
-              {role === ROLES.JEFA_TALLER ? 'Trabajos' : 'Mis trabajos'}
-            </NavLink>
-          )}
-          {puedeVerPrecios && (
-            <NavLink to="/precios" className={({ isActive }) => (isActive ? 'active' : '')}>
-              Precios
+          {puedeVerUsuarios && (
+            <NavLink to="/usuarios" className={({ isActive }) => (isActive ? 'active' : '')}>
+              Usuarios
             </NavLink>
           )}
         </nav>

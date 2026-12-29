@@ -30,8 +30,7 @@ const sumarValores = (obj) => Object.values(obj ?? {}).reduce((acc, n) => acc + 
 function indicadores(metricas) {
   const actual = metricas?.semana_actual ?? {}
   const anterior = metricas?.semana_anterior ?? {}
-  const monto = (m) =>
-    Number(m.pedidos?.monto_estimado || 0) + Number(m.servicios?.monto_estimado || 0)
+  const monto = (m) => Number(m.pedidos?.monto_estimado || 0)
 
   return [
     {

@@ -12,7 +12,7 @@ import {
   validarPrecio,
   validarTexto,
 } from '../lib/validators'
-import { IconEye, IconPencil, IconTrash } from '../components/Icons'
+import { IconEye, IconPencil, IconTicket, IconTrash } from '../components/Icons'
 import FieldError from '../components/FieldError'
 import TelefonoInput from '../components/TelefonoInput'
 import { useValidacion } from '../hooks/useValidacion'
@@ -20,11 +20,11 @@ import { useAuth } from '../hooks/useAuth'
 import { ROLES } from '../lib/roles'
 import iconoTaller from '../assets/icono.png'
 
-const ROLES_SOLO_PROPIOS = [ROLES.CORTADORA, ROLES.OPERARIA]
-
-const TRABAJO_TIPOS = [
-  { tipo: 'corte', field: 'id_usu_corte', label: 'Cortadora' },
-  { tipo: 'armado', field: 'id_usu_armado', label: 'Operaria (armado)' },
+const ROLES_SOLO_PROPIOS = [ROLES.CORTADORA, ROLES.OPERARIA, ROLES.TRABAJADOR]
+const TIPOS_SERVICIO = [
+  { value: 'confeccion_completa', label: 'Confección completa' },
+  { value: 'armado', label: 'Armado' },
+  { value: 'otro', label: 'Otro' },
 ]
 
 const emptyDetalle = () => ({
@@ -33,8 +33,6 @@ const emptyDetalle = () => ({
   precio: '',
   cant_prendas: 1,
   obs_detalle: '',
-  id_usu_corte: '',
-  id_usu_armado: '',
 })
 
 const emptyForm = () => ({
@@ -44,6 +42,7 @@ const emptyForm = () => ({
   fec_ini: '',
   fec_ter: '',
   estado_pedido: ESTADOS_PEDIDO[0],
+  tipo_servicio: TIPOS_SERVICIO[0].value,
   abono: '',
   detalles: [emptyDetalle()],
 })
@@ -51,15 +50,23 @@ const emptyForm = () => ({
 const formatPrecio = (valor) =>
   new Intl.NumberFormat('es-CL', { style: 'currency', currency: 'CLP' }).format(valor)
 
-const getResponsables = (pedido) => {
-  const nombres = new Set()
-  pedido.detalle_pedido?.forEach((d) => {
-    d.trabajo?.forEach((t) => {
-      if (t.usuario) nombres.add(`${t.usuario.nom_usuario} ${t.usuario.ape_usuario}`)
-    })
-  })
-  return [...nombres]
-}
+const totalDetalles = (detalles) => detalles.reduce(
+  (total, detalle) => total + Number(detalle.precio || 0) * Number(detalle.cant_prendas || 0),
+  0,
+)
+
+const totalExtrasPedido = (pedido) => (pedido?.detalle_pedido ?? []).reduce(
+  (total, detalle) => total + (detalle.ficha_prenda ?? []).reduce(
+    (subtotal, ficha) => subtotal + (ficha.ficha_extra ?? []).reduce((sum, extra) => sum + Number(extra.coste || 0), 0),
+    0,
+  ),
+  0,
+)
+
+const totalPedido = (pedido) => Math.max(
+  0,
+  totalDetalles(pedido.detalle_pedido ?? []) + totalExtrasPedido(pedido) - Number(pedido.abono || 0),
+)
 
 export default function Pedidos() {
   const { usuario, role } = useAuth()
@@ -67,21 +74,20 @@ export default function Pedidos() {
 
   const [pedidos, setPedidos] = useState([])
   const [clientes, setClientes] = useState([])
-  const [usuarios, setUsuarios] = useState([])
   const [categoriasPrecio, setCategoriasPrecio] = useState([])
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState(null)
 
   const [modo, setModo] = useState(null) // 'crear' | 'editar' | 'ver' | 'eliminar' | null
   const [pedidoActivo, setPedidoActivo] = useState(null)
+  const [fichasCreadas, setFichasCreadas] = useState(null)
+  const [exportError, setExportError] = useState(null)
+  const [exportandoId, setExportandoId] = useState(null)
   const [form, setForm] = useState(emptyForm())
   const [formError, setFormError] = useState(null)
   const [submitting, setSubmitting] = useState(false)
   const [deleteError, setDeleteError] = useState(null)
   const [deleting, setDeleting] = useState(false)
-
-  const cortadoras = usuarios.filter((u) => u.rol_usu === ROLES.CORTADORA || u.rol_usu === ROLES.JEFA_TALLER)
-  const operarias = usuarios.filter((u) => u.rol_usu === ROLES.OPERARIA || u.rol_usu === ROLES.JEFA_TALLER)
 
   // Clientes ordenados por cantidad de pedidos (el más frecuente primero).
   const clientesOrdenados = useMemo(() => {
@@ -119,7 +125,7 @@ export default function Pedidos() {
     let query = supabase
       .from('pedido')
       .select(
-        'id_pedido, fec_ini, fec_ter, estado_pedido, abono, created_at, cliente:id_cli ( id_cli, nom_cli, num_cli, correo_cli ), detalle_pedido ( id_detalle, tipo_prenda, talla, precio, cant_prendas, obs_detalle, trabajo ( id_trabajo, tipo_trabajo, id_usu, estado, usuario:id_usu ( nom_usuario, ape_usuario ) ) )',
+        'id_pedido, fec_ini, fec_ter, estado_pedido, tipo_servicio, abono, created_at, cliente:id_cli ( id_cli, nom_cli, num_cli, correo_cli ), detalle_pedido ( id_detalle, tipo_prenda, talla, precio, cant_prendas, obs_detalle, ficha_prenda ( id_ficha, codigo, unidad, estado, ficha_extra ( coste ) ) )',
       )
       .order('created_at', { ascending: false })
 
@@ -150,15 +156,6 @@ export default function Pedidos() {
       .order('nom_cli')
 
     if (!error) setClientes(data)
-  }
-
-  const fetchUsuarios = async () => {
-    const { data, error } = await supabase
-      .from('usuario')
-      .select('id_usu, nom_usuario, ape_usuario, rol_usu')
-      .order('nom_usuario')
-
-    if (!error) setUsuarios(data)
   }
 
   const fetchCategoriasPrecio = async () => {
@@ -196,7 +193,7 @@ export default function Pedidos() {
     // Carga inicial de datos: el setState ocurre dentro de fetchPedidos/fetchClientes/fetchUsuarios
     // después del await a Supabase, no de forma síncrona.
     // eslint-disable-next-line react-hooks/set-state-in-effect
-    Promise.all([fetchPedidos(), fetchClientes(), fetchUsuarios(), fetchCategoriasPrecio()]).then(() =>
+    Promise.all([fetchPedidos(), fetchClientes(), fetchCategoriasPrecio()]).then(() =>
       setLoading(false),
     )
   }, [])
@@ -231,6 +228,16 @@ export default function Pedidos() {
     })
   }
 
+  const handleTipoServicioChange = (tipoServicio) => {
+    setForm((prev) => ({
+      ...prev,
+      tipo_servicio: tipoServicio,
+      detalles: tipoServicio === 'otro'
+        ? prev.detalles.map((detalle) => ({ ...detalle, talla: '' }))
+        : prev.detalles,
+    }))
+  }
+
   const handleTallaChange = (index, talla) => {
     tocar(`detalles.${index}.talla`)
     setForm((prev) => {
@@ -258,6 +265,7 @@ export default function Pedidos() {
 
   const abrirCrear = () => {
     if (soloPropios) return
+    setFichasCreadas(null)
     setForm(emptyForm())
     setFormError(null)
     reiniciar()
@@ -279,22 +287,19 @@ export default function Pedidos() {
       fec_ini: pedido.fec_ini ?? '',
       fec_ter: pedido.fec_ter ?? '',
       estado_pedido: ESTADOS_PEDIDO.includes(pedido.estado_pedido) ? pedido.estado_pedido : ESTADOS_PEDIDO[0],
+      tipo_servicio: TIPOS_SERVICIO.some((tipo) => tipo.value === pedido.tipo_servicio)
+        ? pedido.tipo_servicio
+        : TIPOS_SERVICIO[0].value,
       abono: pedido.abono != null ? String(pedido.abono) : '',
       detalles: pedido.detalle_pedido?.length
-        ? pedido.detalle_pedido.map((d) => {
-            const trabajoCorte = d.trabajo?.find((t) => t.tipo_trabajo === 'corte')
-            const trabajoArmado = d.trabajo?.find((t) => t.tipo_trabajo === 'armado')
-            return {
+        ? pedido.detalle_pedido.map((d) => ({
               id_detalle: d.id_detalle,
               tipo_prenda: d.tipo_prenda,
               talla: d.talla ?? '',
               precio: d.precio != null ? String(d.precio) : '',
               cant_prendas: d.cant_prendas,
               obs_detalle: d.obs_detalle ?? '',
-              id_usu_corte: trabajoCorte?.id_usu ? String(trabajoCorte.id_usu) : '',
-              id_usu_armado: trabajoArmado?.id_usu ? String(trabajoArmado.id_usu) : '',
-            }
-          })
+            }))
         : [emptyDetalle()],
     })
     setFormError(null)
@@ -317,6 +322,8 @@ export default function Pedidos() {
     setFormError(null)
     setDeleteError(null)
   }
+
+  const cerrarResultadoFichas = () => setFichasCreadas(null)
 
   const validarPedido = (valores) => {
     const errores = {}
@@ -344,21 +351,22 @@ export default function Pedidos() {
     if (!ESTADOS_PEDIDO.includes(valores.estado_pedido)) {
       errores.estado_pedido = 'Selecciona un estado válido de la lista.'
     }
+    if (!TIPOS_SERVICIO.some((tipo) => tipo.value === valores.tipo_servicio)) {
+      errores.tipo_servicio = 'Selecciona un tipo de servicio válido.'
+    }
 
     valores.detalles.forEach((detalle, index) => {
       const campo = (nombre) => `detalles.${index}.${nombre}`
-      if (!detalle.tipo_prenda.trim()) errores[campo('tipo_prenda')] = 'Indica el tipo de prenda.'
+      if (!detalle.tipo_prenda.trim()) errores[campo('tipo_prenda')] = 'Indica la prenda o actividad.'
       // La talla es obligatoria solo cuando el tipo de prenda es uno existente (elegido
       // de la lista); si la prenda fue escrita a mano (no existe en Precios), la talla
       // queda opcional porque esa prenda no tiene tallas predefinidas.
       const coincideCategoria = categoriasPrecio.some((c) => c.nombre === detalle.tipo_prenda)
-      if (coincideCategoria && !detalle.talla.trim()) errores[campo('talla')] = 'Indica la talla.'
-      errores[campo('cant_prendas')] = validarCantidad(detalle.cant_prendas)
-      if (detalle.precio !== '' || Number(valores.abono) <= 0) {
-        errores[campo('precio')] = validarPrecio(detalle.precio)
+      if (valores.tipo_servicio !== 'otro' && coincideCategoria && !detalle.talla.trim()) {
+        errores[campo('talla')] = 'Indica la talla.'
       }
-      if (!detalle.id_usu_corte) errores[campo('id_usu_corte')] = 'Selecciona una cortadora.'
-      if (!detalle.id_usu_armado) errores[campo('id_usu_armado')] = 'Selecciona una operaria.'
+      errores[campo('cant_prendas')] = validarCantidad(detalle.cant_prendas)
+      errores[campo('precio')] = validarPrecio(detalle.precio)
     })
 
     return soloErrores(errores)
@@ -369,33 +377,6 @@ export default function Pedidos() {
   const cambiarNuevoCliente = (campo, valor) => {
     setForm((prev) => ({ ...prev, nuevoCliente: { ...prev.nuevoCliente, [campo]: valor } }))
     tocar(campo)
-  }
-
-  const syncTrabajoAsignaciones = async (id_detalle, detalle, trabajosExistentes = []) => {
-    for (const { tipo, field } of TRABAJO_TIPOS) {
-      const selectedUsu = detalle[field]
-      const existente = trabajosExistentes.find((t) => t.tipo_trabajo === tipo)
-
-      if (selectedUsu) {
-        if (existente) {
-          if (String(existente.id_usu) !== String(selectedUsu)) {
-            const { error } = await supabase
-              .from('trabajo')
-              .update({ id_usu: selectedUsu })
-              .eq('id_trabajo', existente.id_trabajo)
-            if (error) throw error
-          }
-        } else {
-          const { error } = await supabase
-            .from('trabajo')
-            .insert({ id_detalle, id_usu: selectedUsu, tipo_trabajo: tipo })
-          if (error) throw error
-        }
-      } else if (existente) {
-        const { error } = await supabase.from('trabajo').delete().eq('id_trabajo', existente.id_trabajo)
-        if (error) throw error
-      }
-    }
   }
 
   const guardarDetallesEdicion = async (id_pedido) => {
@@ -422,8 +403,6 @@ export default function Pedidos() {
         .eq('id_detalle', detalle.id_detalle)
       if (error) throw error
 
-      const original = pedidoActivo.detalle_pedido.find((d) => d.id_detalle === detalle.id_detalle)
-      await syncTrabajoAsignaciones(detalle.id_detalle, detalle, original?.trabajo ?? [])
     }
 
     const toInsert = form.detalles.filter((d) => !d.id_detalle)
@@ -443,9 +422,13 @@ export default function Pedidos() {
         .select('id_detalle')
       if (error) throw error
 
-      for (let i = 0; i < toInsert.length; i += 1) {
-        await syncTrabajoAsignaciones(nuevosDetalles[i].id_detalle, toInsert[i], [])
-      }
+      const { error: fichasError } = await supabase.rpc('crear_fichas_detalles', {
+        p_configuracion: nuevosDetalles.map((nuevo) => ({
+          id_detalle: nuevo.id_detalle,
+          pasos: [],
+        })),
+      })
+      if (fichasError) throw fichasError
     }
   }
 
@@ -460,36 +443,15 @@ export default function Pedidos() {
 
     setSubmitting(true)
     try {
-      let id_cli = form.id_cli
-
-      if (form.clienteMode === 'new') {
-        const { data: nuevoCliente, error: clienteError } = await supabase
-          .from('cliente')
-          .insert({
-            nom_cli: form.nuevoCliente.nom_cli.trim(),
-            num_cli: construirCelular(form.nuevoCliente.num_cli),
-            correo_cli: form.nuevoCliente.correo_cli.trim() || null,
-          })
-          .select('id_cli')
-          .single()
-
-        if (clienteError) throw clienteError
-        id_cli = nuevoCliente.id_cli
-      }
-
-      if (!id_cli) {
-        throw new Error('Selecciona o crea un cliente para el pedido.')
-      }
-
-      const pedidoPayload = {
-        id_cli,
-        fec_ini: form.fec_ini || null,
-        fec_ter: form.fec_ter || null,
-        estado_pedido: form.estado_pedido,
-        abono: form.abono !== '' ? Number(form.abono) : null,
-      }
-
       if (modo === 'editar' && pedidoActivo) {
+        const pedidoPayload = {
+          id_cli: Number(form.id_cli),
+          fec_ini: form.fec_ini || null,
+          fec_ter: form.fec_ter || null,
+          estado_pedido: form.estado_pedido,
+          tipo_servicio: form.tipo_servicio,
+          abono: form.abono !== '' ? Number(form.abono) : null,
+        }
         const { error: pedidoError } = await supabase
           .from('pedido')
           .update(pedidoPayload)
@@ -498,36 +460,46 @@ export default function Pedidos() {
 
         await guardarDetallesEdicion(pedidoActivo.id_pedido)
       } else {
-        const { data: nuevoPedido, error: pedidoError } = await supabase
-          .from('pedido')
-          .insert(pedidoPayload)
-          .select('id_pedido')
-          .single()
-
+        const { data: idPedidoCreado, error: pedidoError } = await supabase.rpc('crear_pedido_con_fichas', {
+          p_id_cli: form.clienteMode === 'existing' ? Number(form.id_cli) : null,
+          p_nuevo_cliente:
+            form.clienteMode === 'new'
+              ? {
+                  nom_cli: form.nuevoCliente.nom_cli.trim(),
+                  num_cli: construirCelular(form.nuevoCliente.num_cli),
+                  correo_cli: form.nuevoCliente.correo_cli.trim() || null,
+                }
+              : null,
+          p_fec_ini: form.fec_ini || null,
+          p_fec_ter: form.fec_ter || null,
+          p_estado_pedido: form.estado_pedido,
+          p_abono: form.abono !== '' ? Number(form.abono) : null,
+          p_tipo_servicio: form.tipo_servicio,
+          p_detalles: form.detalles.map((detalle) => ({
+            tipo_prenda: detalle.tipo_prenda.trim(),
+            talla: form.tipo_servicio === 'otro' ? null : detalle.talla || null,
+            precio: detalle.precio !== '' ? Number(detalle.precio) : null,
+            cant_prendas: Number(detalle.cant_prendas),
+            obs_detalle: detalle.obs_detalle || null,
+          })),
+        })
         if (pedidoError) throw pedidoError
 
-        const detallesPayload = form.detalles.map((d) => ({
-          id_pedido: nuevoPedido.id_pedido,
-          tipo_prenda: d.tipo_prenda,
-          talla: d.talla || null,
-          precio: d.precio !== '' ? Number(d.precio) : null,
-          cant_prendas: Number(d.cant_prendas) || 0,
-          obs_detalle: d.obs_detalle || null,
-        }))
-
-        const { data: nuevosDetalles, error: detalleError } = await supabase
-          .from('detalle_pedido')
-          .insert(detallesPayload)
-          .select('id_detalle')
-        if (detalleError) throw detalleError
-
-        for (let i = 0; i < form.detalles.length; i += 1) {
-          await syncTrabajoAsignaciones(nuevosDetalles[i].id_detalle, form.detalles[i], [])
+        const { data: fichas, error: fichasError } = await supabase
+          .from('ficha_prenda')
+          .select('codigo, unidad, id_detalle, tipo_prenda, talla, estado')
+          .eq('id_pedido', idPedidoCreado)
+          .order('id_detalle')
+          .order('unidad')
+        if (fichasError) {
+          setFichasCreadas({ idPedido: idPedidoCreado, error: fichasError.message, items: [] })
+        } else {
+          setFichasCreadas({ idPedido: idPedidoCreado, error: null, items: fichas ?? [] })
         }
       }
 
       cerrarModal()
-      await Promise.all([fetchPedidos(), fetchClientes(), fetchUsuarios()])
+      await Promise.all([fetchPedidos(), fetchClientes()])
     } catch (err) {
       setFormError(err.message ?? 'No se pudo guardar el pedido.')
     } finally {
@@ -572,6 +544,19 @@ export default function Pedidos() {
     setPedidos((prev) => prev.map((p) => (p.id_pedido === id_pedido ? { ...p, estado_pedido } : p)))
   }
 
+  const exportarPedido = async (pedido) => {
+    setExportError(null)
+    setExportandoId(pedido.id_pedido)
+    try {
+      const { descargarFichaPedidoPdf } = await import('../lib/pedidoExport')
+      await descargarFichaPedidoPdf(pedido)
+    } catch (err) {
+      setExportError(err.message ?? 'No se pudo exportar la ficha del pedido.')
+    } finally {
+      setExportandoId(null)
+    }
+  }
+
   return (
     <div className="pedidos-page">
       <div className="pedidos-header">
@@ -588,6 +573,7 @@ export default function Pedidos() {
 
       {loading && <p>Cargando pedidos...</p>}
       {loadError && <p className="form-error">{loadError}</p>}
+      {exportError && <p className="form-error" role="alert">{exportError}</p>}
 
       {!loading && !loadError && (
         <table className="pedidos-table">
@@ -598,7 +584,6 @@ export default function Pedidos() {
               <th>Inicio</th>
               <th>Término</th>
               <th>Prendas</th>
-              <th>Responsable</th>
               <th>Estado</th>
               <th>Acciones</th>
             </tr>
@@ -610,9 +595,8 @@ export default function Pedidos() {
                 <td data-label="Cliente">{pedido.cliente?.nom_cli ?? '—'}</td>
                 <td data-label="Inicio">{pedido.fec_ini ?? '—'}</td>
                 <td data-label="Término">{pedido.fec_ter ?? '—'}</td>
-                <td data-label="Prendas">{pedido.detalle_pedido?.length ?? 0}</td>
-                <td data-label="Responsable">
-                  {getResponsables(pedido).length ? getResponsables(pedido).join(', ') : '—'}
+                <td data-label="Prendas">
+                  {(pedido.detalle_pedido ?? []).reduce((total, detalle) => total + Number(detalle.cant_prendas || 0), 0)}
                 </td>
                 <td data-label="Estado">
                   <select
@@ -633,6 +617,16 @@ export default function Pedidos() {
                   </select>
                 </td>
                 <td className="usuarios-actions" data-label="Acciones">
+                  <button
+                    type="button"
+                    className="icon-btn icon-btn-export"
+                    title="Exportar ficha técnica"
+                    aria-label={`Exportar ficha técnica del pedido ${pedido.id_pedido}`}
+                    disabled={exportandoId === pedido.id_pedido}
+                    onClick={() => exportarPedido(pedido)}
+                  >
+                    <IconTicket />
+                  </button>
                   <button
                     type="button"
                     className="icon-btn"
@@ -669,7 +663,7 @@ export default function Pedidos() {
             ))}
             {pedidos.length === 0 && (
               <tr>
-                <td colSpan={8} className="table-empty">Todavía no hay pedidos registrados.</td>
+                <td colSpan={7} className="table-empty">Todavía no hay pedidos registrados.</td>
               </tr>
             )}
           </tbody>
@@ -831,6 +825,19 @@ export default function Pedidos() {
                   <FieldError mensaje={errorDe('estado_pedido')} />
                 </label>
                 <label>
+                  Tipo de servicio
+                  <select
+                    value={form.tipo_servicio}
+                    onChange={(e) => handleTipoServicioChange(e.target.value)}
+                    aria-invalid={Boolean(errorDe('tipo_servicio'))}
+                  >
+                    {TIPOS_SERVICIO.map((tipo) => (
+                      <option key={tipo.value} value={tipo.value}>{tipo.label}</option>
+                    ))}
+                  </select>
+                  <FieldError mensaje={errorDe('tipo_servicio')} />
+                </label>
+                <label>
                   Abono (CLP) <span className="campo-opcional">(opcional)</span>
                   <input
                     type="number"
@@ -843,10 +850,19 @@ export default function Pedidos() {
                   />
                   <FieldError mensaje={errorDe('abono')} />
                 </label>
+                <label>
+                  Coste total (CLP)
+                  <input
+                    type="text"
+                    readOnly
+                    value={formatPrecio(Math.max(0, totalDetalles(form.detalles) + totalExtrasPedido(pedidoActivo) - Number(form.abono || 0)))}
+                    aria-label="Coste total de referencia, calculado descontando el abono"
+                  />
+                </label>
               </fieldset>
 
               <fieldset>
-                <legend>Detalle de prendas</legend>
+                <legend>{form.tipo_servicio === 'otro' ? 'Detalle de actividades' : 'Detalle de prendas'}</legend>
                 <datalist id="datalist-tipos-prenda">
                   {categoriasPrecio.map((c) => (
                     <option key={c.nombre} value={c.nombre} />
@@ -860,42 +876,41 @@ export default function Pedidos() {
                           list="datalist-tipos-prenda"
                           value={detalle.tipo_prenda}
                           onChange={(e) => handleTipoPrendaChange(index, e.target.value)}
-                          placeholder="Tipo de prenda"
-                          aria-label="Tipo de prenda"
+                          placeholder={form.tipo_servicio === 'otro' ? 'Actividad o arreglo' : 'Tipo de prenda'}
+                          aria-label={form.tipo_servicio === 'otro' ? 'Actividad o arreglo' : 'Tipo de prenda'}
                           aria-invalid={Boolean(errorDe(`detalles.${index}.tipo_prenda`))}
                         />
                         <FieldError mensaje={errorDe(`detalles.${index}.tipo_prenda`)} />
                       </div>
-                      <div>
-                        <input
-                          list={`datalist-tallas-${index}`}
-                          value={detalle.talla}
-                          onChange={(e) => handleTallaChange(index, e.target.value)}
-                          placeholder={
-                            categoriasPrecio.some((c) => c.nombre === detalle.tipo_prenda)
-                              ? 'Talla'
-                              : 'Talla (opcional)'
-                          }
-                          aria-label="Talla"
-                          aria-invalid={Boolean(errorDe(`detalles.${index}.talla`))}
-                        />
-                        <datalist id={`datalist-tallas-${index}`}>
-                          {getTallasDisponibles(detalle.tipo_prenda).map((talla) => (
-                            <option key={talla} value={talla} />
-                          ))}
-                        </datalist>
-                        <FieldError mensaje={errorDe(`detalles.${index}.talla`)} />
-                      </div>
+                      {form.tipo_servicio !== 'otro' && (
+                        <div>
+                          <input
+                            list={`datalist-tallas-${index}`}
+                            value={detalle.talla}
+                            onChange={(e) => handleTallaChange(index, e.target.value)}
+                            placeholder={categoriasPrecio.some((c) => c.nombre === detalle.tipo_prenda) ? 'Talla' : 'Talla (opcional)'}
+                            aria-label="Talla"
+                            aria-invalid={Boolean(errorDe(`detalles.${index}.talla`))}
+                          />
+                          <datalist id={`datalist-tallas-${index}`}>
+                            {getTallasDisponibles(detalle.tipo_prenda).map((talla) => (
+                              <option key={talla} value={talla} />
+                            ))}
+                          </datalist>
+                          <FieldError mensaje={errorDe(`detalles.${index}.talla`)} />
+                        </div>
+                      )}
                       <div>
                         <input
                           inputMode="numeric"
-                          placeholder="Cantidad"
-                          aria-label="Cantidad"
+                          placeholder="Cantidad de prendas (copias)"
+                          aria-label="Cantidad de prendas (copias)"
                           value={detalle.cant_prendas}
                           onChange={(e) => handleDetalleChange(index, 'cant_prendas', e.target.value.replace(/\D/g, ''))}
                           aria-invalid={Boolean(errorDe(`detalles.${index}.cant_prendas`))}
                         />
                         <FieldError mensaje={errorDe(`detalles.${index}.cant_prendas`)} />
+                        <small className="ficha-id-hint">Cada copia recibe su código individual</small>
                       </div>
                       <button
                         type="button"
@@ -906,46 +921,12 @@ export default function Pedidos() {
                         Quitar
                       </button>
                     </div>
-                    <div className="detalle-asignacion">
-                      <label>
-                        Cortadora
-                        <select
-                          value={detalle.id_usu_corte}
-                          onChange={(e) => handleDetalleChange(index, 'id_usu_corte', e.target.value)}
-                          aria-invalid={Boolean(errorDe(`detalles.${index}.id_usu_corte`))}
-                        >
-                          <option value="">Selecciona una cortadora</option>
-                          {cortadoras.map((u) => (
-                            <option key={u.id_usu} value={u.id_usu}>
-                              {u.nom_usuario} {u.ape_usuario}
-                            </option>
-                          ))}
-                        </select>
-                        <FieldError mensaje={errorDe(`detalles.${index}.id_usu_corte`)} />
-                      </label>
-                      <label>
-                        Operaria (armado)
-                        <select
-                          value={detalle.id_usu_armado}
-                          onChange={(e) => handleDetalleChange(index, 'id_usu_armado', e.target.value)}
-                          aria-invalid={Boolean(errorDe(`detalles.${index}.id_usu_armado`))}
-                        >
-                          <option value="">Selecciona una operaria</option>
-                          {operarias.map((u) => (
-                            <option key={u.id_usu} value={u.id_usu}>
-                              {u.nom_usuario} {u.ape_usuario}
-                            </option>
-                          ))}
-                        </select>
-                        <FieldError mensaje={errorDe(`detalles.${index}.id_usu_armado`)} />
-                      </label>
-                    </div>
                     <label className="detalle-precio-label">
-                      Precio (CLP)
+                      Coste individual (CLP)
                       <input
                         inputMode="numeric"
                         maxLength={MAX_DIGITOS_PRECIO}
-                        placeholder="Precio (CLP)"
+                        placeholder="Coste por prenda"
                         value={detalle.precio}
                         onChange={(e) => handleDetalleChange(index, 'precio', limpiarPrecio(e.target.value))}
                         aria-invalid={Boolean(errorDe(`detalles.${index}.precio`))}
@@ -1021,12 +1002,14 @@ export default function Pedidos() {
                 </span>
               </div>
               <div className="detalle-field">
-                <span className="detalle-label">Responsable(s)</span>
+                <span className="detalle-label">Tipo de servicio</span>
                 <span className="detalle-value">
-                  {getResponsables(pedidoActivo).length
-                    ? getResponsables(pedidoActivo).join(', ')
-                    : '—'}
+                  {TIPOS_SERVICIO.find((tipo) => tipo.value === pedidoActivo.tipo_servicio)?.label ?? 'Confección completa'}
                 </span>
+              </div>
+              <div className="detalle-field">
+                <span className="detalle-label">Coste total de referencia</span>
+                <span className="detalle-value">{formatPrecio(totalPedido(pedidoActivo))}</span>
               </div>
               <div className="detalle-field">
                 <span className="detalle-label">Prendas</span>
@@ -1034,8 +1017,7 @@ export default function Pedidos() {
                   {pedidoActivo.detalle_pedido?.length ? (
                     <ul className="detalle-prendas-list">
                       {pedidoActivo.detalle_pedido.map((d) => {
-                        const trabajoCorte = d.trabajo?.find((t) => t.tipo_trabajo === 'corte')
-                        const trabajoArmado = d.trabajo?.find((t) => t.tipo_trabajo === 'armado')
+                        const fichas = [...(d.ficha_prenda ?? [])].sort((a, b) => a.unidad - b.unidad)
                         return (
                           <li key={d.id_detalle}>
                             {d.cant_prendas}x {d.tipo_prenda}
@@ -1043,17 +1025,17 @@ export default function Pedidos() {
                             {d.precio != null ? ` — ${formatPrecio(d.precio)}` : ''}
                             {d.obs_detalle ? ` — ${d.obs_detalle}` : ''}
                             <br />
-                            <small>
-                              Corte:{' '}
-                              {trabajoCorte?.usuario
-                                ? `${trabajoCorte.usuario.nom_usuario} ${trabajoCorte.usuario.ape_usuario} (${trabajoCorte.estado})`
-                                : 'sin asignar'}
-                              {' · '}
-                              Armado:{' '}
-                              {trabajoArmado?.usuario
-                                ? `${trabajoArmado.usuario.nom_usuario} ${trabajoArmado.usuario.ape_usuario} (${trabajoArmado.estado})`
-                                : 'sin asignar'}
-                            </small>
+                            <div className="pedido-fichas-list">
+                              {fichas.map((ficha) => (
+                                <span className="pedido-ficha-id" key={ficha.id_ficha}>
+                                  <code>{ficha.codigo}</code>
+                                  <small>Unidad {ficha.unidad} · {ficha.estado}</small>
+                                </span>
+                              ))}
+                              {fichas.length === 0 && (
+                                <small>Sin ID de prenda. Ejecuta la migración de fichas para generarla.</small>
+                              )}
+                            </div>
                           </li>
                         )
                       })}
@@ -1064,7 +1046,16 @@ export default function Pedidos() {
                 </span>
               </div>
             </div>
+            {exportError && <p className="form-error" role="alert">{exportError}</p>}
             <div className="modal-actions">
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={exportandoId === pedidoActivo.id_pedido}
+                onClick={() => exportarPedido(pedidoActivo)}
+              >
+                {exportandoId === pedidoActivo.id_pedido ? 'Exportando...' : 'Exportar ficha técnica'}
+              </button>
               <button type="button" className="btn-secondary" onClick={cerrarModal}>
                 Cerrar
               </button>
@@ -1092,6 +1083,34 @@ export default function Pedidos() {
               </button>
               <button type="button" className="btn-danger" disabled={deleting} onClick={confirmarEliminar}>
                 {deleting ? 'Eliminando...' : 'Eliminar'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {fichasCreadas && (
+        <div className="modal-overlay" onClick={cerrarResultadoFichas}>
+          <div className="modal-card modal-card-lg ficha-codigos-modal" onClick={(event) => event.stopPropagation()}>
+            <h2>Pedido #{fichasCreadas.idPedido} creado</h2>
+            <p className="modal-hint">Códigos de prenda asignados por la base de datos.</p>
+            {fichasCreadas.error ? (
+              <p className="form-error">
+                El pedido se guardó, pero no se pudieron cargar los códigos: {fichasCreadas.error}
+              </p>
+            ) : (
+              <ul className="ficha-codigos-list">
+                {fichasCreadas.items.map((ficha) => (
+                  <li key={ficha.codigo}>
+                    <span>{ficha.tipo_prenda}{ficha.talla ? ` · Talla ${ficha.talla}` : ''} · Unidad {ficha.unidad}</span>
+                    <code>{ficha.codigo}</code>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <div className="modal-actions">
+              <button type="button" className="btn-secondary" onClick={cerrarResultadoFichas}>
+                Cerrar
               </button>
             </div>
           </div>

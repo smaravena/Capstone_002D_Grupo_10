@@ -10,10 +10,9 @@ import {
   validarTexto,
 } from '../lib/validators'
 import FieldError from '../components/FieldError'
+import { IconTrash } from '../components/Icons'
 import { useValidacion } from '../hooks/useValidacion'
 import iconoTaller from '../assets/icono.png'
-
-const NUEVA_TALLA = '__nueva_talla__'
 
 const emptyNuevaCategoria = () => ({
   nombre: '',
@@ -22,12 +21,6 @@ const emptyNuevaCategoria = () => ({
   talla: '',
   precio: '',
 })
-
-const validarPrecioCategoria = ({ esNueva, tallaNueva, precio }) =>
-  soloErrores({
-    tallaNueva: esNueva ? validarRequerido(tallaNueva, 'la talla') : null,
-    precio: validarPrecio(precio),
-  })
 
 const validarNuevaCategoria = (form) =>
   soloErrores({
@@ -48,25 +41,14 @@ export default function Precios() {
 
   // Modal de categoría
   const [categoriaActiva, setCategoriaActiva] = useState(null)
-  const [tallaSeleccionada, setTallaSeleccionada] = useState('')
-  const [tallaNueva, setTallaNueva] = useState('')
-  const [precioInput, setPrecioInput] = useState('')
+  const [nombreCategoriaBorrador, setNombreCategoriaBorrador] = useState('')
+  const [tallasBorrador, setTallasBorrador] = useState([])
   const [formError, setFormError] = useState(null)
   const [submitting, setSubmitting] = useState(false)
 
   // Modal de nueva categoría
   const [nuevaCategoriaForm, setNuevaCategoriaForm] = useState(emptyNuevaCategoria())
 
-  // Modal de eliminar
-  const [precioActivo, setPrecioActivo] = useState(null)
-  const [deleteError, setDeleteError] = useState(null)
-  const [deleting, setDeleting] = useState(false)
-
-  const valCategoria = useValidacion(validarPrecioCategoria, {
-    esNueva: tallaSeleccionada === NUEVA_TALLA,
-    tallaNueva,
-    precio: precioInput,
-  })
   const valNueva = useValidacion(validarNuevaCategoria, nuevaCategoriaForm)
 
   const cambiarNuevaCategoria = (campo, valor) => {
@@ -112,22 +94,20 @@ export default function Precios() {
   const cerrarModal = () => {
     setModo(null)
     setCategoriaActiva(null)
-    setTallaSeleccionada('')
-    setTallaNueva('')
-    setPrecioInput('')
+    setNombreCategoriaBorrador('')
+    setTallasBorrador([])
     setFormError(null)
-    setPrecioActivo(null)
-    setDeleteError(null)
   }
 
   const abrirCategoria = (categoria) => {
     setCategoriaActiva(categoria)
-    const primera = categoria.tallas[0]
-    setTallaSeleccionada(primera ? primera.talla : NUEVA_TALLA)
-    setTallaNueva('')
-    setPrecioInput(primera ? String(primera.precio) : '')
+    setNombreCategoriaBorrador(categoria.nombre)
+    setTallasBorrador(categoria.tallas.map((fila) => ({
+      id_precio: fila.id_precio,
+      talla: fila.talla,
+      precio: String(fila.precio),
+    })))
     setFormError(null)
-    valCategoria.reiniciar()
     setModo('categoria')
   }
 
@@ -138,46 +118,79 @@ export default function Precios() {
     setModo('nuevaCategoria')
   }
 
-  const handleSeleccionTalla = (value) => {
-    setTallaSeleccionada(value)
-    setTallaNueva('')
-    setFormError(null)
-    valCategoria.reiniciar()
-    if (value === NUEVA_TALLA) {
-      setPrecioInput('')
-    } else {
-      const fila = categoriaActiva?.tallas.find((t) => t.talla === value)
-      setPrecioInput(fila ? String(fila.precio) : '')
-    }
-  }
-
-  const filaSeleccionada = useMemo(() => {
-    if (!categoriaActiva || tallaSeleccionada === NUEVA_TALLA) return null
-    return categoriaActiva.tallas.find((t) => t.talla === tallaSeleccionada) ?? null
-  }, [categoriaActiva, tallaSeleccionada])
-
   const guardarPrecioCategoria = async (event) => {
     event.preventDefault()
     setFormError(null)
 
-    const esNueva = tallaSeleccionada === NUEVA_TALLA
-    const talla = (esNueva ? tallaNueva : tallaSeleccionada).trim()
-    const precio = Number(precioInput)
-
-    if (!valCategoria.validarEnvio()) return
+    const tallasNormalizadas = tallasBorrador.map((fila) => ({
+      ...fila,
+      talla: fila.talla.trim(),
+      precio: String(fila.precio).trim(),
+    }))
+    const nombreNormalizado = nombreCategoriaBorrador.trim()
+    if (!nombreNormalizado) {
+      setFormError('El nombre de la categoría es obligatorio.')
+      return
+    }
+    const nombres = tallasNormalizadas.map((fila) => fila.talla.toLocaleLowerCase('es-CL'))
+    if (tallasNormalizadas.length === 0) {
+      setFormError('La categoría debe tener al menos una talla.')
+      return
+    }
+    if (tallasNormalizadas.some((fila) => !fila.talla)) {
+      setFormError('Todas las tallas deben tener un nombre.')
+      return
+    }
+    if (new Set(nombres).size !== nombres.length) {
+      setFormError('No puede haber tallas repetidas en la categoría.')
+      return
+    }
+    const errorPrecio = tallasNormalizadas.find((fila) => validarPrecio(fila.precio))
+    if (errorPrecio) {
+      setFormError('Revisa los precios: cada talla debe tener un precio válido.')
+      return
+    }
 
     setSubmitting(true)
     try {
-      if (esNueva) {
+      const originales = categoriaActiva.tallas
+      if (nombreNormalizado !== categoriaActiva.nombre) {
         const { error } = await supabase
-          .from('precio_prenda')
-          .insert({ id_categoria: categoriaActiva.id_categoria, talla, precio })
+          .from('categoria_prenda')
+          .update({ nombre: nombreNormalizado })
+          .eq('id_categoria', categoriaActiva.id_categoria)
         if (error) throw error
-      } else {
+      }
+
+      const idsConservados = tallasNormalizadas.filter((fila) => fila.id_precio).map((fila) => fila.id_precio)
+      const idsEliminados = originales
+        .filter((fila) => !idsConservados.includes(fila.id_precio))
+        .map((fila) => fila.id_precio)
+
+      if (idsEliminados.length) {
+        const { error } = await supabase.from('precio_prenda').delete().in('id_precio', idsEliminados)
+        if (error) throw error
+      }
+
+      for (const fila of tallasNormalizadas.filter((item) => item.id_precio)) {
+        const original = originales.find((item) => item.id_precio === fila.id_precio)
+        if (original.talla === fila.talla && String(original.precio) === fila.precio) continue
         const { error } = await supabase
           .from('precio_prenda')
-          .update({ precio })
-          .eq('id_precio', filaSeleccionada.id_precio)
+          .update({ talla: fila.talla, precio: Number(fila.precio) })
+          .eq('id_precio', fila.id_precio)
+        if (error) throw error
+      }
+
+      const nuevas = tallasNormalizadas.filter((fila) => !fila.id_precio)
+      if (nuevas.length) {
+        const { error } = await supabase.from('precio_prenda').insert(
+          nuevas.map((fila) => ({
+            id_categoria: categoriaActiva.id_categoria,
+            talla: fila.talla,
+            precio: Number(fila.precio),
+          })),
+        )
         if (error) throw error
       }
 
@@ -185,6 +198,37 @@ export default function Precios() {
       cerrarModal()
     } catch (err) {
       setFormError(err.message ?? 'No se pudo guardar el precio.')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const eliminarCategoria = async () => {
+    if (!categoriaActiva) return
+    const confirmar = window.confirm(
+      `¿Eliminar la categoría "${categoriaActiva.nombre}" y todos sus precios? Esta acción no se puede deshacer.`,
+    )
+    if (!confirmar) return
+
+    setFormError(null)
+    setSubmitting(true)
+    try {
+      const { error: preciosError } = await supabase
+        .from('precio_prenda')
+        .delete()
+        .eq('id_categoria', categoriaActiva.id_categoria)
+      if (preciosError) throw preciosError
+
+      const { error: categoriaError } = await supabase
+        .from('categoria_prenda')
+        .delete()
+        .eq('id_categoria', categoriaActiva.id_categoria)
+      if (categoriaError) throw categoriaError
+
+      await fetchPrecios()
+      cerrarModal()
+    } catch (err) {
+      setFormError(err.message ?? 'No se pudo eliminar la categoría.')
     } finally {
       setSubmitting(false)
     }
@@ -227,28 +271,6 @@ export default function Precios() {
     }
   }
 
-  const abrirEliminar = (precio) => {
-    setPrecioActivo(precio)
-    setDeleteError(null)
-    setModo('eliminar')
-  }
-
-  const confirmarEliminar = async () => {
-    if (!precioActivo) return
-
-    setDeleting(true)
-    setDeleteError(null)
-    const { error } = await supabase.from('precio_prenda').delete().eq('id_precio', precioActivo.id_precio)
-    setDeleting(false)
-
-    if (error) {
-      setDeleteError(error.message)
-      return
-    }
-    await fetchPrecios()
-    cerrarModal()
-  }
-
   return (
     <div className="precios-page">
       <div className="usuarios-header">
@@ -268,26 +290,28 @@ export default function Precios() {
         <div className="precios-admin-grid">
           {categorias.map((categoria) => {
             const Icono = getIconoCategoria(categoria.icono)
-            const montos = categoria.tallas.map((t) => t.precio)
-            const min = Math.min(...montos)
-            const max = Math.max(...montos)
             return (
-              <button
-                type="button"
+              <section
                 key={categoria.id_categoria}
                 className="precio-card precio-card-admin"
                 style={{ '--card-color': categoria.color ?? 'var(--accent)' }}
-                onClick={() => abrirCategoria(categoria)}
               >
                 <div className="precio-card-header">
                   <Icono />
                   <h3>{categoria.nombre}</h3>
                 </div>
-                <p className="precio-card-resumen">
-                  {categoria.tallas.length} {categoria.tallas.length === 1 ? 'talla' : 'tallas'} ·{' '}
-                  {min === max ? formatPrecio(min) : `${formatPrecio(min)} – ${formatPrecio(max)}`}
-                </p>
-              </button>
+                <ul className="precio-list precio-admin-list">
+                  {categoria.tallas.map((fila) => (
+                    <li key={fila.id_precio}>
+                      <span>{fila.talla}</span>
+                      <span className="precio-monto">{formatPrecio(fila.precio)}</span>
+                    </li>
+                  ))}
+                </ul>
+                <button type="button" className="btn-secondary precio-admin-edit" onClick={() => abrirCategoria(categoria)}>
+                  Editar precios
+                </button>
+              </section>
             )
           })}
           {categorias.length === 0 && <p>Todavía no hay precios registrados.</p>}
@@ -297,71 +321,97 @@ export default function Precios() {
       {modo === 'categoria' && categoriaActiva && (
         <div className="modal-overlay" onClick={cerrarModal}>
           <div className="modal-card modal-card-lg" onClick={(e) => e.stopPropagation()}>
-            <h2>{categoriaActiva.nombre}</h2>
+            <h2>Editar categoría</h2>
             <form className="usuario-form" onSubmit={guardarPrecioCategoria} noValidate>
               <label>
-                Talla
-                <select value={tallaSeleccionada} onChange={(e) => handleSeleccionTalla(e.target.value)}>
-                  {categoriaActiva.tallas.map((fila) => (
-                    <option key={fila.talla} value={fila.talla}>
-                      {fila.talla}
-                    </option>
-                  ))}
-                  <option value={NUEVA_TALLA}>+ Agregar nueva talla...</option>
-                </select>
-              </label>
-
-              {tallaSeleccionada === NUEVA_TALLA && (
-                <label>
-                  Nombre de la nueva talla
-                  <input
-                    value={tallaNueva}
-                    onChange={(e) => {
-                      setTallaNueva(e.target.value)
-                      valCategoria.tocar('tallaNueva')
-                    }}
-                    placeholder="Ej: Talla 14 y 16"
-                    aria-invalid={Boolean(valCategoria.errorDe('tallaNueva'))}
-                  />
-                  <FieldError mensaje={valCategoria.errorDe('tallaNueva')} />
-                </label>
-              )}
-
-              <label>
-                Precio actual (CLP)
+                Nombre de la categoría
                 <input
-                  inputMode="numeric"
-                  maxLength={MAX_DIGITOS_PRECIO}
-                  value={precioInput}
-                  onChange={(e) => {
-                    setPrecioInput(limpiarPrecio(e.target.value))
-                    valCategoria.tocar('precio')
-                  }}
-                  aria-invalid={Boolean(valCategoria.errorDe('precio'))}
+                  value={nombreCategoriaBorrador}
+                  onChange={(event) => setNombreCategoriaBorrador(event.target.value)}
+                  aria-label="Nombre de la categoría"
+                  maxLength={100}
                 />
-                <FieldError mensaje={valCategoria.errorDe('precio')} />
               </label>
+              <div className="precios-edit-table-wrap">
+                <table className="precios-edit-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Talla</th>
+                      <th scope="col">Precio (CLP)</th>
+                      <th scope="col"><span className="visually-hidden">Acciones</span></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {tallasBorrador.map((fila, index) => (
+                      <tr key={fila.id_precio ?? fila.idBorrador}>
+                        <td>
+                          <input
+                            aria-label={`Nombre de talla ${index + 1}`}
+                            value={fila.talla}
+                            onChange={(event) => setTallasBorrador((actuales) => actuales.map((item) =>
+                              item === fila ? { ...item, talla: event.target.value } : item,
+                            ))}
+                            placeholder="Nombre de talla"
+                            maxLength={60}
+                          />
+                        </td>
+                        <td>
+                          <input
+                            aria-label={`Precio para ${fila.talla || `nueva talla ${index + 1}`}`}
+                            inputMode="numeric"
+                            maxLength={MAX_DIGITOS_PRECIO}
+                            value={fila.precio}
+                            onChange={(event) => setTallasBorrador((actuales) => actuales.map((item) =>
+                              item === fila ? { ...item, precio: limpiarPrecio(event.target.value) } : item,
+                            ))}
+                          />
+                        </td>
+                        <td>
+                          <button
+                            type="button"
+                            className="icon-btn icon-btn-danger"
+                            title={`Quitar talla ${fila.talla || 'nueva'}`}
+                            aria-label={`Quitar talla ${fila.talla || 'nueva'}`}
+                            onClick={() => setTallasBorrador((actuales) => actuales.filter((item) => item !== fila))}
+                          >
+                            <IconTrash />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {tallasBorrador.length === 0 && <p className="ficha-empty">Agrega al menos una talla.</p>}
+              </div>
+
+              <button
+                type="button"
+                className="btn-secondary precios-add-size"
+                onClick={() => setTallasBorrador((actuales) => [
+                  ...actuales,
+                  { idBorrador: crypto.randomUUID(), talla: '', precio: '' },
+                ])}
+              >
+                + Agregar talla
+              </button>
 
               {formError && <p className="form-error">{formError}</p>}
 
-              <div className="modal-actions modal-actions-split">
-                {filaSeleccionada && (
-                  <button
-                    type="button"
-                    className="btn-danger"
-                    onClick={() => abrirEliminar(filaSeleccionada)}
-                  >
-                    Eliminar talla
-                  </button>
-                )}
-                <div className="modal-actions">
-                  <button type="button" className="btn-secondary" onClick={cerrarModal}>
-                    Cerrar
-                  </button>
-                  <button type="submit" disabled={submitting}>
-                    {submitting ? 'Guardando...' : 'Guardar'}
-                  </button>
-                </div>
+              <div className="modal-actions">
+                <button
+                  type="button"
+                  className="btn-danger precios-delete-category"
+                  onClick={eliminarCategoria}
+                  disabled={submitting}
+                >
+                  Eliminar categoría
+                </button>
+                <button type="button" className="btn-secondary" onClick={cerrarModal} disabled={submitting}>
+                  Cancelar
+                </button>
+                <button type="submit" disabled={submitting}>
+                  {submitting ? 'Guardando...' : 'Guardar cambios'}
+                </button>
               </div>
             </form>
           </div>
@@ -446,32 +496,6 @@ export default function Precios() {
         </div>
       )}
 
-      {modo === 'eliminar' && precioActivo && (
-        <div className="modal-overlay" onClick={cerrarModal}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h2>Eliminar talla</h2>
-            <p>
-              ¿Seguro que deseas eliminar el siguiente precio?
-              <br />
-              <strong>
-                {categoriaActiva?.nombre} — {precioActivo.talla}
-              </strong>
-            </p>
-            <p className="modal-hint">Esta acción no se puede deshacer y dejará de mostrarse en el landing.</p>
-
-            {deleteError && <p className="form-error">{deleteError}</p>}
-
-            <div className="modal-actions">
-              <button type="button" className="btn-secondary" onClick={() => setModo('categoria')}>
-                Cancelar
-              </button>
-              <button type="button" className="btn-danger" disabled={deleting} onClick={confirmarEliminar}>
-                {deleting ? 'Eliminando...' : 'Eliminar'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   )
 }

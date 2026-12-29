@@ -10,9 +10,8 @@ import Unauthorized from './pages/Unauthorized'
 import Pedidos from './pages/Pedidos'
 import Usuarios from './pages/Usuarios'
 import Clientes from './pages/Clientes'
-import MisTrabajos from './pages/MisTrabajos'
 import Precios from './pages/Precios'
-import Servicios from './pages/Servicios'
+import FichasTrabajo from './pages/FichasTrabajo'
 import Dashboard from './pages/Dashboard'
 import {
   ROLES_MODULO_DASHBOARD,
@@ -21,7 +20,6 @@ import {
   ROLES_MODULO_CLIENTES,
   ROLES_MODULO_MIS_TRABAJOS,
   ROLES_MODULO_PRECIOS,
-  ROLES_MODULO_SERVICIOS,
 } from './lib/roles'
 import './App.css'
 
@@ -79,7 +77,23 @@ function App() {
               path="/mis-trabajos"
               element={
                 <ProtectedRoute allowedRoles={ROLES_MODULO_MIS_TRABAJOS}>
-                  <MisTrabajos />
+                  <FichasTrabajo />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/fichas"
+              element={
+                <ProtectedRoute allowedRoles={ROLES_MODULO_MIS_TRABAJOS}>
+                  <FichasTrabajo />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/trabajos-hechos"
+              element={
+                <ProtectedRoute allowedRoles={ROLES_MODULO_MIS_TRABAJOS}>
+                  <FichasTrabajo vista="historial" />
                 </ProtectedRoute>
               }
             />
@@ -88,14 +102,6 @@ function App() {
               element={
                 <ProtectedRoute allowedRoles={ROLES_MODULO_PRECIOS}>
                   <Precios />
-                </ProtectedRoute>
-              }
-            />
-            <Route
-              path="/servicios"
-              element={
-                <ProtectedRoute allowedRoles={ROLES_MODULO_SERVICIOS}>
-                  <Servicios />
                 </ProtectedRoute>
               }
             />
