@@ -2,7 +2,6 @@ import { useState } from 'react'
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from '../hooks/useAuth'
 import {
-  ROLES,
   ROLES_MODULO_USUARIOS,
   ROLES_MODULO_CLIENTES,
   ROLES_MODULO_PEDIDOS,
@@ -74,13 +73,10 @@ export default function Layout() {
           )}
           {puedeVerMisTrabajos && (
             <>
-              <NavLink
-                to={role === ROLES.JEFA_TALLER ? '/fichas' : '/mis-trabajos'}
-                className={({ isActive }) => (isActive ? 'active' : '')}
-              >
-                {role === ROLES.JEFA_TALLER ? 'Fichas' : 'Ficha de prenda'}
+              <NavLink to="/fichas" className={({ isActive }) => (isActive ? 'active' : '')}>
+                Fichas
               </NavLink>
-              <NavLink to="/trabajos-hechos" className={({ isActive }) => (isActive ? 'active' : '')}>
+              <NavLink to="/historial" className={({ isActive }) => (isActive ? 'active' : '')}>
                 Historial
               </NavLink>
             </>

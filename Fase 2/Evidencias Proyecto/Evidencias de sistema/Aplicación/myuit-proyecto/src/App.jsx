@@ -74,14 +74,6 @@ function App() {
               }
             />
             <Route
-              path="/mis-trabajos"
-              element={
-                <ProtectedRoute allowedRoles={ROLES_MODULO_MIS_TRABAJOS}>
-                  <FichasTrabajo />
-                </ProtectedRoute>
-              }
-            />
-            <Route
               path="/fichas"
               element={
                 <ProtectedRoute allowedRoles={ROLES_MODULO_MIS_TRABAJOS}>
@@ -90,7 +82,7 @@ function App() {
               }
             />
             <Route
-              path="/trabajos-hechos"
+              path="/historial"
               element={
                 <ProtectedRoute allowedRoles={ROLES_MODULO_MIS_TRABAJOS}>
                   <FichasTrabajo vista="historial" />

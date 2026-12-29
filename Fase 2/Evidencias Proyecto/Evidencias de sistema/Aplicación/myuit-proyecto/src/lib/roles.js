@@ -24,7 +24,7 @@ export const ROLES_MODULO_CLIENTES = [ROLES.JEFA_TALLER]
 // prendas escolares que se muestra en el landing público).
 export const ROLES_MODULO_PRECIOS = [ROLES.JEFA_TALLER]
 
-// Roles que pueden entrar a "Mis trabajos" (tareas de corte/armado).
+// Roles que pueden entrar a "Fichas" (tareas de corte/armado).
 // Los roles operativos solo ven las suyas; Jefa de taller ve además todas
 // las fichas y trabajos hechos del taller (ver FichasTrabajo.jsx).
 export const ROLES_MODULO_MIS_TRABAJOS = [
@@ -44,8 +44,9 @@ export const ROLES_MODULO_DASHBOARD = [ROLES.JEFA_TALLER]
 
 // Ruta a la que se redirige a cada rol justo después de iniciar sesión.
 export function getHomeRoute(role) {
+  if (role === ROLES.JEFA_TALLER) return '/pedidos'
   if (ROLES_MODULO_DASHBOARD.includes(role)) return '/dashboard'
+  if (ROLES_MODULO_MIS_TRABAJOS.includes(role)) return '/fichas'
   if (ROLES_MODULO_PEDIDOS.includes(role)) return '/pedidos'
-  if (ROLES_MODULO_MIS_TRABAJOS.includes(role)) return '/mis-trabajos'
   return '/'
 }

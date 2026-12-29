@@ -182,7 +182,7 @@ export default function FichasTrabajo({ vista = 'ficha' }) {
     <div className="pedidos-page ficha-page">
       <div className="pedidos-header">
         <h1 className="page-title">
-          {muestraHistorial ? 'Trabajos hechos' : 'Ficha de prenda'}
+          {muestraHistorial ? 'Historial' : 'Fichas'}
           <img src={iconoTaller} alt="" className="page-title-icon" />
         </h1>
       </div>

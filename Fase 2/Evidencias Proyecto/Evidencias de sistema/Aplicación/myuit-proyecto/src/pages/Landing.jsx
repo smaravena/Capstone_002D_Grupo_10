@@ -4,6 +4,7 @@ import Logo from '../components/Logo'
 import SocialIcons from '../components/SocialIcons'
 import Carousel from '../components/Carousel'
 import { useAuth } from '../hooks/useAuth'
+import { getHomeRoute } from '../lib/roles'
 import { supabase } from '../lib/supabaseClient'
 import { getIconoCategoria } from '../lib/preciosCategorias'
 import fotoTaller1 from '../assets/foto_taller1.jpeg'
@@ -82,7 +83,7 @@ export default function Landing() {
   const [menuAbierto, setMenuAbierto] = useState(false)
   const [precios, setPrecios] = useState([])
   const [preciosError, setPreciosError] = useState(false)
-  const { isAuthenticated } = useAuth()
+  const { isAuthenticated, role } = useAuth()
 
   useEffect(() => {
     let activo = true
@@ -140,7 +141,7 @@ export default function Landing() {
           <a href="#ubicacion">Ubicación</a>
           <a href="#contacto">Contacto</a>
         </nav>
-        <Link to={isAuthenticated ? '/usuarios' : '/login'} className="btn-login">
+        <Link to={isAuthenticated ? getHomeRoute(role) : '/login'} className="btn-login">
           {isAuthenticated ? 'Ingresar' : 'Iniciar sesión'}
         </Link>
       </header>
